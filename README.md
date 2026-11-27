@@ -1,147 +1,201 @@
 # `to`
 
-Release 0.1.5.
+Release 0.2.0.
 
-`to` is a small Rust CLI for project-scoped TODO lists. It walks up from your current working directory, finds the nearest `.todo` file, and operates on that task list automatically. `to init` also prepares `CLAUDE.md` and `AGENTS.md` so AI coding agents know to use the project TODO list.
+`to` is a zero-dependency Rust CLI for Markdown project and roadmap task boards (`TODO.md`), built for both humans and AI coding agents. It supports nested directory scopes, Markdown sections, subtasks, multi-line notes (including fenced code blocks), date-grouped archiving (`Archive.md`), automatic GitHub Wiki sync (`Home.md` / `_Sidebar.md`), and machine-readable `--json` output.
 
 ## Install
+
+From source:
+
+```bash
+cargo install --path .
+```
+
+Or from crates.io:
 
 ```bash
 cargo install tto
 ```
 
-That installs the executable as `to`, so you run it like:
+This installs the `to` binary:
 
 ```bash
 to init
 ```
+
+## Root Discovery & Nested Scopes
+
+`to` resolves the board root in the following order:
+
+1. **Explicit directory**: `-C <dir>` / `--dir <dir>` or the `TO_DIR` environment variable targets `<dir>` directly without walking upward.
+2. **Pointer file (`.to`)**: Searching upward from the current directory, if a `.to` file is found, its target path (e.g. `docs/roadmap`, resolved relative to the `.to` file) is used directly as the root.
+3. **Nearest `TODO.md`**: Searching upward for `TODO.md` (or nested board files in the current directory).
+
+### Multi-Board Layout
+
+Within a root directory, `to` automatically discovers `TODO.md` (scope `root`) and nested scope boards using unique filenames (`TODO-<slug>.md`, `*-todo.md`, or `*.todo.md`) that are safe for flat wikis like GitHub Wiki:
+
+```text
+docs/roadmap/
+├── Home.md              # Auto-synced overview (between markers)
+├── _Sidebar.md          # Optional auto-synced sidebar (between markers)
+├── Archive.md           # Archived completed tasks grouped by YYYY-MM-DD
+├── TODO.md              # scope: root
+├── ios/
+│   ├── TODO-ios.md      # scope: ios
+│   └── v1/
+│       └── TODO-ios-v1.md  # scope: ios/v1
+└── sync/
+    └── TODO-sync.md     # scope: sync
+```
+
+Hidden directories (`.git`, etc.), underscore-prefixed directories (`_private`), `archive`, `target`, and `node_modules` are skipped during discovery.
+
+### Task References (`<ref>`)
+
+Tasks can be addressed by either:
+
+- **Global 1-based number**: `1`, `5`
+- **Scoped reference**: `ios:1`, `sync:2`, `ios/v1:3`, `root:1`
 
 ## Usage
 
+### Global Options (accepted anywhere)
+
 ```bash
-to
-to init
-to ls
-to ls branch
-to ls --priority high
-to ls --label backend
-to add "implement streaming responses"
-to add "critical API fix" --priority high --label backend --label api
-to add "write unit tests" --parent 1
-to edit
-to mv 4 2
-to done 1 2
-to do 1 2
-to do 1 2 -b feature/batch-work
-to do 1 --create-branch
-to uncheck 1 2
-to scan
-to rm 2 3
-to prune
-to next
-to tree 1
+-C, --dir <dir>    Use <dir> directly as the `to` root (or set TO_DIR)
+--json             Machine-readable JSON output for agents and scripts
+--no-sync          Skip auto-updating Home.md / _Sidebar.md after writes
 ```
 
-## `.todo` format
+### Commands
+
+```bash
+# Inspect & navigate
+to                                            # List all tasks across scopes
+to ls [query] [--scope <scope>] [--section <sec>] [--priority <high|medium|low>] \
+              [--label <label>] [--open|--hide-done|--done|--all] [--notes]
+to open [query] [filters...]                  # Shortcut for `to ls --open`
+to show <ref>                                 # Full task details, notes, and subtasks
+to tree <ref>                                 # Task subtree with notes
+to next [--scope <scope>]                     # First unfinished task
+to scopes                                     # List all discovered scopes with counts
+to root                                       # Print resolved root and board files
+
+# Create, edit & organize
+to init [dir] [--scope <nested/path>]         # Initialize TODO.md (zero side effects)
+to add "title" [--scope <scope>] [--parent <ref>] [--section <sec>] \
+               [--priority <high|medium|low>] [--label <label>] \
+               [--note <text> | --note-file <path>] [--done]
+to edit [<ref>] ["new title"] [--text <t>] [--priority <high|medium|low|none>] \
+        [--label <l1,l2>] [--add-label <l>] [--rm-label <l>] \
+        [--note <text> | --note-file <path>] [--append-note <text>] [--clear-note] \
+        [--section <sec>] [--done | --undone]
+to edit [--scope <scope>]                     # Open board file in $EDITOR
+to mv <ref> <position>                        # Reorder within board
+to mv <ref> [--scope <scope>] [--section <sec>]  # Move across sections or scopes
+
+# Complete, archive & clean up
+to done <ref> [ref ...] [--archive]           # Mark completed (optionally archive immediately)
+to uncheck <ref> [ref ...]                    # Reopen task(s) (alias: reopen)
+to rm <ref> [ref ...]                         # Remove task(s) with subtasks and notes
+to archive [ref ...] [--scope <scope>] [--file <path>] [--dry-run]
+to prune [--scope <scope>]                    # Permanently delete completed tasks without open subtasks
+
+# Wiki sync, scanning & agent runner
+to home [--init]                              # Sync Home.md and _Sidebar.md
+to scan [dir] [--scope <scope>]               # Import `TODO:` comments from git-tracked files
+to do <ref> [ref ...] [-b <branch> | --create-branch]
+```
+
+## Markdown Format (`TODO.md`)
+
+Boards are standard GitHub-Flavored Markdown files with lossless round-tripping of preambles, `##` sections, subtasks, and multi-line notes:
+
+```markdown
+# Project TODO
+
+## Now
+
+- [ ] Implement streaming responses @high #backend #api
+  Keep SSE chunk boundaries clean and handle client disconnects.
+  ```bash
+  cargo test -- streaming
+  ```
+  - [ ] Write unit tests
+- [ ] Add sqlite persistence @medium #storage
+
+## Backlog
+
+- [x] Setup CLI parser
+```
+
+- **Sections**: Top-level `## Section Name` headings group tasks; `--section` supports exact, case-insensitive, or unique substring matching.
+- **Subtasks**: Indented checkboxes using 2 spaces per nesting level (`- [ ]` / `- [x]`).
+- **Metadata**: Trailing `@high`, `@medium`, `@low` and `#label` tags. Numeric references like `#123` (GitHub issues/PRs) are preserved as plain task text.
+- **Notes**: Indented lines beneath a task attach as multi-line notes, preserving blank lines and fenced code blocks. Use `--note -` to read multi-line notes from `stdin`, or `--note-file <path>` to load from a file.
+
+## Archiving (`Archive.md`)
+
+`to archive` (or `to done <ref> --archive`) moves completed top-level subtrees (or specified completed refs) out of active boards into `Archive.md`, grouped under `## YYYY-MM-DD` headings with the newest date on top:
+
+- Completed subtasks belonging to an open parent are left untouched during automatic archiving.
+- Tasks archived from nested scopes are tagged with `[<scope>]` for context.
+- Use `--dry-run` to preview what would be archived, or `--file <path>` for a custom archive path.
+
+## GitHub Wiki Sync (`Home.md` & `_Sidebar.md`)
+
+When `Home.md` contains the markers below, every write command automatically refreshes the overview (unless `--no-sync` is passed):
+
+```markdown
+# Project Roadmap
+
+<!-- to:home:start -->
+<!-- to:home:end -->
+```
+
+- Run `to home --init` to create `Home.md` or append markers if missing.
+- Completed task subtrees are folded into `<details>` blocks, and metadata tags are rendered in backticks (e.g. `` `high` ``) so `@high` never pings GitHub users.
+- In multi-board setups, sibling Markdown design docs in nested scope folders are automatically linked.
+- If `_Sidebar.md` contains `<!-- to:sidebar:start -->` and `<!-- to:sidebar:end -->`, it is synced automatically as well.
+
+## Agent-Friendly Workflow
+
+`to` is designed for non-interactive AI agent workflows:
+
+- **Zero side effects on `init`**: `to init` only creates the target `TODO.md` board and never modifies `CLAUDE.md`, `AGENTS.md`, or other files.
+- **Structured output**: Pass `--json` to any command for clean JSON output including refs, scopes, sections, priorities, labels, and notes.
+- **Non-interactive editing**: `to edit <ref>` updates title, priority, labels, notes, section, and status directly via flags without opening `$EDITOR`.
+- **Direct targeting**: Use `-C <dir>` or `TO_DIR=<dir>` to operate on a separate docs/wiki directory cleanly from any working directory.
+
+## Example Session
 
 ```text
-[ ] implement streaming responses
-  [ ] write unit tests
-[ ] add sqlite persistence @medium #storage
-[x] setup CLI parser
-```
+$ to init docs/roadmap
+$ echo "docs/roadmap" > .to
+$ to home --init
 
-Subtasks are stored as indented tasks using two spaces per nesting level. Priority and labels are stored as plain trailing tags: `@high`, `@medium`, `@low`, and `#label`.
+$ to add "CloudKit multi-device sync" --scope ios --priority high --label sync,manual \
+    --note "Test on two devices in Development environment."
+Added task ios:1: CloudKit multi-device sync @high #sync #manual
 
-## Scan TODO comments
+$ to add "Write integration tests" --parent ios:1
+Added task ios:2: Write integration tests
 
-`to scan` looks through git-tracked files in the current project and imports lines containing `TODO:` into `.todo`.
+$ to edit ios:1 --append-note "Verify account switch behavior."
+Updated task ios:1: CloudKit multi-device sync @high #sync #manual
 
-```rust
-// TODO: add sqlite persistence
-// TODO: implement streaming responses
-```
+$ to open --scope ios
+$ to show ios:1
+$ to ls --scope ios --json
 
-## Example session
-
-```text
-$ to init
-Initialized /projects/api/.todo
-Updated agent doc /projects/api/CLAUDE.md
-Updated agent doc /projects/api/AGENTS.md
-
-$ to add "implement streaming responses"
-Added task 1: implement streaming responses
-
-$ to add "add sqlite persistence" --priority medium --label storage
-Added task 2: add sqlite persistence @medium #storage
-
-$ to add "write unit tests" --parent 1
-Added task 2: write unit tests
-
-$ to add "critical API fix" --priority high --label backend --label api
-Added task 4: critical API fix @high #backend #api
-
-$ to ls
-Tasks from /projects/api/.todo
-1. [ ] implement streaming responses
-2. [ ]   write unit tests
-3. [ ] add sqlite persistence @medium #storage
-4. [ ] critical API fix @high #backend #api
-Open: 4  Done: 0
-
-$ to tree 1
-1. [ ] implement streaming responses
-2. [ ]   write unit tests
-
-$ to ls sqlite
-Tasks from /projects/api/.todo
-Filter: "sqlite"
-3. [ ] add sqlite persistence @medium #storage
-Matches: 1  Open: 1  Done: 0
-
-$ to ls --priority high --label backend
-Tasks from /projects/api/.todo
-Priority: high
-Labels: #backend
-4. [ ] critical API fix @high #backend #api
-Matches: 1  Open: 1  Done: 0
-
-$ to next
-Next task: 1. implement streaming responses
-
-$ to do 1 2
-# launches opencode with a prompt telling it to do tasks 1 and 2 and use `to` to inspect the todo list
-
-$ to do 1 2 -b feature/batch-work
-# switches to branch `feature/batch-work`, then launches opencode
-
-$ to do 1 --create-branch
-# creates or switches to `feature/implement-streaming-responses`, then launches opencode
-
-$ to done 1 2
-Completed task 1: implement streaming responses
-Completed task 2: write unit tests
-
-$ to uncheck 1 2
-Unchecked task 1: implement streaming responses
-Unchecked task 2: write unit tests
-
+$ to done ios:1 ios:2 --archive
 $ to scan
-Added 2 tasks from git-tracked TODO comments.
 ```
 
 ## Notes
 
-- `to` searches for `.todo` starting in the current directory and then each parent directory.
-- If no `.todo` file is found, the command tells you to run `to init` in the project root.
-- `to init` creates `.todo` when needed and adds an idempotent `to` usage section to `CLAUDE.md` and `AGENTS.md`.
-- `to scan` only reads git version-controlled files.
-- `to add "task text" --priority <high|medium|low> --label <label>` stores task metadata as `@priority` and `#label` tags.
-- `to ls [query] --priority <high|medium|low> --label <label>` filters task text and metadata while preserving the original task numbers. Repeat `--label` or pass comma-separated labels to require multiple labels.
-- `to add "task text" --parent <number>` inserts a subtask under the selected task, after any existing subtasks.
-- `to tree <number>` shows a task and its nested subtasks without unrelated tasks.
-- `to do <number> [number ...] [-b <branch-name>]` launches `opencode --prompt ...` from the `.todo` project root with the selected task numbers and a built-in agent prompt that tells the agent to use `to` to inspect the todo list. With `-b`, it switches to the named branch first, creating it when needed.
-- `to do <number> [number ...] --create-branch` creates or switches to a generated task branch before launching `opencode`. Single-task branches use `feature/<task-slug>`, for example `feature/implement-streaming-responses`; multi-task branches use `feature/tasks-1-2`.
-- `to done`, `to uncheck`, and `to rm` accept multiple task numbers.
-- Task numbers are 1-based.
+- `to scan` only inspects git-tracked files and skips board/wiki files (`TODO.md`, `TODO-*.md`, `Home.md`, `Archive.md`, `_Sidebar.md`, `_Footer.md`).
+- `to do <ref> [ref ...] [-b <branch> | --create-branch]` launches `opencode --prompt ...` from the board root, optionally switching to or creating a git branch first (`feature/<task-slug>` for a single task, or `feature/tasks-<ids>` for multiple).
+- `to done`, `to uncheck`, `to rm`, and `to archive` all accept multiple `<ref>` arguments.

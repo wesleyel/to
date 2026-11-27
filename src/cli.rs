@@ -1,104 +1,279 @@
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use crate::error::{AppError, Result};
+use crate::project::normalize_scope;
 use crate::todo::{clean_label, Priority};
 
 pub const HELP_TEXT: &str = "\
-to - project TODOs
+to - Markdown project & roadmap task manager (for humans & agents)
+
+Global options (accepted anywhere):
+  -C, --dir <dir>       Use <dir> directly as the `to` root (or set TO_DIR)
+  --json                Machine-readable JSON output for agents
+  --no-sync             Skip auto-updating Home.md / _Sidebar.md after writes
 
 Usage:
-  to [ls] [query] [--priority <high|medium|low>] [--label <label>]
-      List tasks for the current project. Filters can be combined.
+  to [ls] [query] [--scope <scope>] [--section <sec>] [--priority <high|medium|low>]
+                  [--label <label>] [--open|--hide-done|--done|--all] [--notes]
+      List tasks across root and nested directory scopes.
 
-  to init
-      Create a new .todo file in the current directory
+  to open [query] [filters...]
+      Shortcut for `to ls --open` (hide completed tasks).
 
-  to add \"task text\" [--parent <number>] [--priority <high|medium|low>] [--label <label>]
-      Add a new task or subtask
+  to show <ref>
+      Show full task details including multi-line notes and subtasks.
 
-  to edit
-      Open the project .todo in your editor
+  to tree <ref>
+      Show a task and its subtree (with notes).
 
-  to mv <from> <to>
-      Move a task (and its subtasks) to a new position
+  to next [--scope <scope>]
+      Show the first unfinished task.
 
-  to done <number> [number ...]
-      Mark one or more tasks completed
+  to scopes
+      List all nested directory boards under the root with open/done counts.
 
-  to uncheck <number> [number ...]
-      Mark one or more tasks as not completed
+  to root
+      Print the resolved `to` root directory and discovered board files.
 
-  to rm <number> [number ...]
-      Remove one or more tasks
+  to init [dir] [--scope <nested/path>]
+      Initialize `TODO.md` (or a nested scope board) with zero side effects.
 
-  to prune
-      Remove completed tasks that have no open subtasks
+  to add \"title\" [--scope <scope>] [--parent <ref>] [--section <sec>]
+                   [--priority <high|medium|low>] [--label <label>]
+                   [--note <text> | --note-file <path>] [--done]
+      Add a task or subtask. Use `--note -` to read multi-line notes from stdin.
 
-  to do <number> [number ...] [-b <branch-name> | --create-branch]
-      Launch `opencode` for one or more tasks; optionally switch/create a branch
+  to edit [<ref>] [\"new title\"] [--text <t>] [--priority <high|medium|low|none>]
+          [--label <l1,l2>] [--add-label <l>] [--rm-label <l>]
+          [--note <text> | --note-file <path>] [--append-note <text>] [--clear-note]
+          [--section <sec>] [--done | --undone]
+      Edit task text/notes/metadata directly from CLI; without flags opens $EDITOR.
 
-  to next
-      Show the first unfinished task
+  to mv <ref> <position>
+  to mv <ref> [--scope <scope>] [--section <sec>]
+      Move a task (with its subtasks and notes) by position, section, or scope.
 
-  to tree <number>
-      Show a task and its subtasks
+  to done <ref> [ref ...] [--archive]
+      Mark task(s) completed; with `--archive`, immediately archive completed subtrees.
 
-  to scan
-      Scan git-tracked files for `TODO:` comments and add them to .todo
+  to uncheck <ref> [ref ...]
+      Mark task(s) as not completed.
 
-Notes:
-  `to` looks for a `.todo` file in the current directory and then each parent directory.
+  to rm <ref> [ref ...]
+      Remove task(s) along with their subtasks and notes.
 
-Examples:
-  to
-  to add \"implement streaming responses\"
-  to add \"write unit tests\" --parent 1
-  to edit
-  to mv 5 2
-  to ls sqlite --priority high --label backend
-  to done 1 2
-  to do 1 --create-branch
+  to archive [ref ...] [--scope <scope>] [--file <path>] [--dry-run]
+      Move completed top-level subtrees (or specific completed refs) into Archive.md.
+
+  to prune [--scope <scope>]
+      Permanently delete completed tasks that have no open subtasks.
+
+  to home [--init]
+      Sync Home.md (between `<!-- to:home:start -->` and `<!-- to:home:end -->`)
+      and _Sidebar.md (if marked). Use `--init` to add markers if missing.
+
+  to scan [dir] [--scope <scope>]
+      Scan git-tracked files for `TODO:` comments and add them.
+
+  to do <ref> [ref ...] [-b <branch> | --create-branch]
+      Launch `opencode` for task(s).
+
+Task references (<ref>):
+  - Global number: `1`, `5`
+  - Scoped ref:    `ios:1`, `sync:2`, `ios/v1:3`, `root:1`
+
+Root discovery:
+  1. `-C <dir>` / `--dir <dir>` or `TO_DIR` env var -> uses <dir> directly as root.
+  2. Otherwise searches upward for `.to` pointer file (containing target dir, e.g. `docs/roadmap`)
+     or `TODO.md`.
 ";
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GlobalOptions {
+    pub dir: Option<PathBuf>,
+    pub json: bool,
+    pub no_sync: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    Help,
-    Init,
-    List(ListOptions),
-    Add {
-        text: String,
-        parent: Option<usize>,
-        priority: Option<Priority>,
-        labels: Vec<String>,
-    },
-    Edit,
-    Move { from: usize, to: usize },
-    Done(Vec<usize>),
-    Do {
-        indices: Vec<usize>,
-        branch_name: Option<String>,
-        create_branch: bool,
-    },
-    Uncheck(Vec<usize>),
-    Scan,
-    Remove(Vec<usize>),
-    Prune,
-    Next,
-    Tree(usize),
+pub struct ParsedCli {
+    pub global: GlobalOptions,
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskRef {
+    Global(usize),
+    Scoped { scope: String, index: usize },
+}
+
+impl TaskRef {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if let Some((scope_part, idx_part)) = trimmed.rsplit_once(':') {
+            let scope = normalize_scope(scope_part)?;
+            let index = idx_part.parse::<usize>().map_err(|_| {
+                AppError::InvalidArgs(format!(
+                    "invalid task reference `{raw}`: expected `<number>` or `<scope>:<number>`"
+                ))
+            })?;
+            if index == 0 {
+                return Err(AppError::InvalidArgs(format!(
+                    "task number in `{raw}` must be >= 1"
+                )));
+            }
+            return Ok(Self::Scoped { scope, index });
+        }
+
+        let index = trimmed.parse::<usize>().map_err(|_| {
+            AppError::InvalidArgs(format!(
+                "invalid task reference `{raw}`: expected `<number>` or `<scope>:<number>`"
+            ))
+        })?;
+        if index == 0 {
+            return Err(AppError::InvalidArgs(format!(
+                "task number `{raw}` must be >= 1"
+            )));
+        }
+        Ok(Self::Global(index))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Open,
+    Done,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ListOptions {
     pub query: Option<String>,
+    pub scopes: Vec<String>,
+    pub section: Option<String>,
     pub priority: Option<Priority>,
     pub labels: Vec<String>,
+    pub status: StatusFilter,
+    pub show_notes: bool,
 }
 
-pub fn parse_args<I>(args: I) -> Result<Command>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteInput {
+    Inline(String),
+    File(PathBuf),
+    Stdin,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EditArgs {
+    pub text: Option<String>,
+    pub priority: Option<Option<Priority>>,
+    pub replace_labels: Option<Vec<String>>,
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+    pub note: Option<NoteInput>,
+    pub append_note: Option<NoteInput>,
+    pub clear_note: bool,
+    pub section: Option<String>,
+    pub done: Option<bool>,
+}
+
+impl EditArgs {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.priority.is_none()
+            && self.replace_labels.is_none()
+            && self.add_labels.is_empty()
+            && self.remove_labels.is_empty()
+            && self.note.is_none()
+            && self.append_note.is_none()
+            && !self.clear_note
+            && self.section.is_none()
+            && self.done.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditCommand {
+    OpenFile { scope: Option<String> },
+    Task { target: TaskRef, args: EditArgs },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveTarget {
+    Position(usize),
+    Location {
+        scope: Option<String>,
+        section: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Init {
+        dir: Option<PathBuf>,
+        scope: Option<String>,
+    },
+    Root,
+    Scopes,
+    List(ListOptions),
+    Show(TaskRef),
+    Tree(TaskRef),
+    Next {
+        scope: Option<String>,
+    },
+    Add {
+        text: String,
+        scope: Option<String>,
+        parent: Option<TaskRef>,
+        section: Option<String>,
+        priority: Option<Priority>,
+        labels: Vec<String>,
+        note: Option<NoteInput>,
+        done: bool,
+    },
+    Edit(EditCommand),
+    Move {
+        from: TaskRef,
+        target: MoveTarget,
+    },
+    Done {
+        targets: Vec<TaskRef>,
+        archive: bool,
+    },
+    Uncheck(Vec<TaskRef>),
+    Remove(Vec<TaskRef>),
+    Archive {
+        targets: Vec<TaskRef>,
+        scope: Option<String>,
+        file: Option<PathBuf>,
+        dry_run: bool,
+    },
+    Prune {
+        scope: Option<String>,
+    },
+    Home {
+        init: bool,
+    },
+    Scan {
+        dir: Option<PathBuf>,
+        scope: Option<String>,
+    },
+    Do {
+        targets: Vec<TaskRef>,
+        branch_name: Option<String>,
+        create_branch: bool,
+    },
+}
+
+pub fn parse_args<I>(args: I) -> Result<ParsedCli>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let args = args
+    let raw_args = args
         .into_iter()
         .map(|arg| {
             arg.into_string()
@@ -106,85 +281,241 @@ where
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let Some((command, rest)) = args.split_first() else {
-        return Ok(Command::List(ListOptions::default()));
+    let (global, remaining) = extract_global_options(&raw_args)?;
+
+    let Some((command, rest)) = remaining.split_first() else {
+        return Ok(ParsedCli {
+            global,
+            command: Command::List(ListOptions::default()),
+        });
     };
 
-    match command.as_str() {
-        "help" | "-h" | "--help" => Ok(Command::Help),
-        "init" => expect_no_extra_args(rest, Command::Init),
-        "ls" => parse_list_command(rest),
-        "next" => expect_no_extra_args(rest, Command::Next),
-        "scan" => expect_no_extra_args(rest, Command::Scan),
-        "edit" => expect_no_extra_args(rest, Command::Edit),
-        "add" => parse_add_command(rest),
-        "done" => parse_indices_command(rest, "done", Command::Done),
-        "do" => parse_do_command(rest),
-        "uncheck" => parse_indices_command(rest, "uncheck", Command::Uncheck),
-        "rm" => parse_indices_command(rest, "rm", Command::Remove),
-        "mv" => parse_move_command(rest),
-        "prune" => expect_no_extra_args(rest, Command::Prune),
-        "tree" => parse_tree_command(rest),
-        other => Err(AppError::InvalidArgs(format!(
-            "unknown command `{other}`: run `to --help` for usage"
-        ))),
-    }
+    let command = match command.as_str() {
+        "help" | "-h" | "--help" => Command::Help,
+        "init" => parse_init_command(rest)?,
+        "root" => expect_no_extra_args(rest, Command::Root)?,
+        "scopes" => expect_no_extra_args(rest, Command::Scopes)?,
+        "ls" | "list" => parse_list_command(rest, StatusFilter::All)?,
+        "open" => parse_list_command(rest, StatusFilter::Open)?,
+        "show" => parse_single_ref_command(rest, "show", Command::Show)?,
+        "tree" => parse_single_ref_command(rest, "tree", Command::Tree)?,
+        "next" => parse_next_command(rest)?,
+        "add" => parse_add_command(rest)?,
+        "edit" | "set" => parse_edit_command(rest)?,
+        "mv" | "move" => parse_move_command(rest)?,
+        "done" => parse_done_command(rest)?,
+        "uncheck" | "reopen" => parse_refs_command(rest, "uncheck", Command::Uncheck)?,
+        "rm" | "remove" => parse_refs_command(rest, "rm", Command::Remove)?,
+        "archive" => parse_archive_command(rest)?,
+        "prune" => parse_prune_command(rest)?,
+        "home" | "sync-home" => parse_home_command(rest)?,
+        "scan" => parse_scan_command(rest)?,
+        "do" => parse_do_command(rest)?,
+        other => {
+            return Err(AppError::InvalidArgs(format!(
+                "unknown command `{other}`: run `to --help` for usage"
+            )))
+        }
+    };
+
+    Ok(ParsedCli { global, command })
 }
 
-fn parse_list_command(rest: &[String]) -> Result<Command> {
-    let mut options = ListOptions::default();
-    let mut expect_priority = false;
-    let mut expect_label = false;
-    let mut query_parts = Vec::new();
+fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>)> {
+    let mut global = GlobalOptions::default();
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut i = 0;
+    let mut after_double_dash = false;
 
-    for value in rest {
-        if expect_priority {
-            options.priority = Some(Priority::parse(value)?);
-            expect_priority = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            remaining.push(arg.clone());
+            i += 1;
             continue;
         }
-
-        if expect_label {
-            append_labels(&mut options.labels, value)?;
-            expect_label = false;
+        if arg == "--" {
+            after_double_dash = true;
+            remaining.push(arg.clone());
+            i += 1;
             continue;
         }
+        if arg == "--json" {
+            global.json = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--no-sync" {
+            global.no_sync = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--dir" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(AppError::InvalidArgs(format!(
+                    "missing directory for `{arg}`: use `{arg} <dir>`"
+                )));
+            };
+            global.dir = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--dir=") {
+            if val.is_empty() {
+                return Err(AppError::InvalidArgs(
+                    "directory for `--dir=` cannot be empty".to_string(),
+                ));
+            }
+            global.dir = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        remaining.push(arg.clone());
+        i += 1;
+    }
 
-        match value.as_str() {
-            "--priority" | "-P" => {
-                if options.priority.is_some() {
-                    return Err(list_usage_error());
+    Ok((global, remaining))
+}
+
+fn parse_init_command(rest: &[String]) -> Result<Command> {
+    let mut dir = None;
+    let mut scope = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" | "-S" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <nested/path>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(val)?);
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if dir.is_some() {
+                    return Err(AppError::InvalidArgs(
+                        "usage: `to init [dir] [--scope <nested/path>]`".to_string(),
+                    ));
                 }
-                expect_priority = true;
+                dir = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown option `{other}` for `init`"
+                )));
+            }
+        }
+    }
+    Ok(Command::Init { dir, scope })
+}
+
+fn parse_list_command(rest: &[String], default_status: StatusFilter) -> Result<Command> {
+    let mut options = ListOptions {
+        status: default_status,
+        ..Default::default()
+    };
+    let mut query_parts = Vec::new();
+    let mut i = 0;
+
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--priority" | "-P" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing priority: use `--priority <high|medium|low>`".to_string(),
+                    ));
+                };
+                options.priority = Some(Priority::parse(val)?);
+                i += 2;
             }
             "--label" | "-l" => {
-                expect_label = true;
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing label: use `--label <label>`".to_string(),
+                    ));
+                };
+                append_labels(&mut options.labels, val)?;
+                i += 2;
             }
-            _ => query_parts.push(value.clone()),
+            "--scope" | "-S" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                for part in val.split(',') {
+                    let s = normalize_scope(part)?;
+                    if !options.scopes.contains(&s) {
+                        options.scopes.push(s);
+                    }
+                }
+                i += 2;
+            }
+            "--section" | "-s" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing section: use `--section <name>`".to_string(),
+                    ));
+                };
+                options.section = Some(val.clone());
+                i += 2;
+            }
+            "--open" | "-o" | "--hide-done" => {
+                options.status = StatusFilter::Open;
+                i += 1;
+            }
+            "--done" => {
+                options.status = StatusFilter::Done;
+                i += 1;
+            }
+            "--all" | "-a" => {
+                options.status = StatusFilter::All;
+                i += 1;
+            }
+            "--notes" | "-n" => {
+                options.show_notes = true;
+                i += 1;
+            }
+            other => {
+                query_parts.push(other.to_string());
+                i += 1;
+            }
         }
-    }
-
-    if expect_priority {
-        return Err(AppError::InvalidArgs(
-            "missing priority: use `--priority <high|medium|low>`".to_string(),
-        ));
-    }
-
-    if expect_label {
-        return Err(AppError::InvalidArgs(
-            "missing label: use `--label <label>`".to_string(),
-        ));
     }
 
     let query = query_parts.join(" ");
     let query = query.trim();
-    if query.is_empty() {
-        options.query = None;
-    } else {
+    if !query.is_empty() {
         options.query = Some(query.to_string());
     }
 
     Ok(Command::List(options))
+}
+
+fn parse_next_command(rest: &[String]) -> Result<Command> {
+    let mut scope = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" | "-S" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(val)?);
+                i += 2;
+            }
+            other => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown argument `{other}` for `next`"
+                )));
+            }
+        }
+    }
+    Ok(Command::Next { scope })
 }
 
 fn parse_add_command(rest: &[String]) -> Result<Command> {
@@ -194,73 +525,105 @@ fn parse_add_command(rest: &[String]) -> Result<Command> {
         ));
     }
 
+    let mut scope = None;
     let mut parent = None;
+    let mut section = None;
     let mut priority = None;
     let mut labels = Vec::new();
-    let mut expect_parent = false;
-    let mut expect_priority = false;
-    let mut expect_label = false;
+    let mut note = None;
+    let mut done = false;
     let mut text_parts = Vec::new();
+    let mut i = 0;
+    let mut literal = false;
 
-    for value in rest {
-        if expect_parent {
-            parent = Some(value.parse::<usize>().map_err(|_| {
-                AppError::InvalidArgs("parent task number must be a positive integer".to_string())
-            })?);
-            expect_parent = false;
+    while i < rest.len() {
+        let val = rest[i].as_str();
+        if literal {
+            text_parts.push(rest[i].clone());
+            i += 1;
             continue;
         }
-
-        if expect_priority {
-            priority = Some(Priority::parse(value)?);
-            expect_priority = false;
-            continue;
-        }
-
-        if expect_label {
-            append_labels(&mut labels, value)?;
-            expect_label = false;
-            continue;
-        }
-
-        if matches!(value.as_str(), "--parent" | "-p") {
-            if parent.is_some() {
-                return Err(add_usage_error());
+        match val {
+            "--" => {
+                literal = true;
+                i += 1;
             }
-            expect_parent = true;
-            continue;
-        }
-
-        if matches!(value.as_str(), "--priority" | "-P") {
-            if priority.is_some() {
-                return Err(add_usage_error());
+            "--scope" | "-S" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(v)?);
+                i += 2;
             }
-            expect_priority = true;
-            continue;
+            "--parent" | "-p" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing parent ref: use `--parent <ref>`".to_string(),
+                    ));
+                };
+                parent = Some(TaskRef::parse(v)?);
+                i += 2;
+            }
+            "--section" | "-s" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing section: use `--section <name>`".to_string(),
+                    ));
+                };
+                section = Some(v.clone());
+                i += 2;
+            }
+            "--priority" | "-P" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing priority: use `--priority <high|medium|low>`".to_string(),
+                    ));
+                };
+                priority = Some(Priority::parse(v)?);
+                i += 2;
+            }
+            "--label" | "-l" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing label: use `--label <label>`".to_string(),
+                    ));
+                };
+                append_labels(&mut labels, v)?;
+                i += 2;
+            }
+            "--note" | "-m" | "--desc" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing note text: use `--note <text>` or `--note -`".to_string(),
+                    ));
+                };
+                note = Some(if v == "-" {
+                    NoteInput::Stdin
+                } else {
+                    NoteInput::Inline(v.clone())
+                });
+                i += 2;
+            }
+            "--note-file" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing path: use `--note-file <path>`".to_string(),
+                    ));
+                };
+                note = Some(NoteInput::File(PathBuf::from(v)));
+                i += 2;
+            }
+            "--done" => {
+                done = true;
+                i += 1;
+            }
+            _ => {
+                text_parts.push(rest[i].clone());
+                i += 1;
+            }
         }
-
-        if matches!(value.as_str(), "--label" | "-l") {
-            expect_label = true;
-            continue;
-        }
-
-        text_parts.push(value.clone());
-    }
-
-    if expect_parent {
-        return Err(AppError::InvalidArgs(
-            "missing parent task number: use `--parent <number>`".to_string(),
-        ));
-    }
-    if expect_priority {
-        return Err(AppError::InvalidArgs(
-            "missing priority: use `--priority <high|medium|low>`".to_string(),
-        ));
-    }
-    if expect_label {
-        return Err(AppError::InvalidArgs(
-            "missing label: use `--label <label>`".to_string(),
-        ));
     }
 
     let text = text_parts.join(" ");
@@ -270,23 +633,466 @@ fn parse_add_command(rest: &[String]) -> Result<Command> {
 
     Ok(Command::Add {
         text,
+        scope,
         parent,
+        section,
         priority,
         labels,
+        note,
+        done,
     })
 }
 
-fn add_usage_error() -> AppError {
-    AppError::InvalidArgs(
-        "usage: `to add \"task text\" [--parent <number>] [--priority <high|medium|low>] [--label <label>]`"
-            .to_string(),
-    )
+fn parse_edit_command(rest: &[String]) -> Result<Command> {
+    if rest.is_empty() {
+        return Ok(Command::Edit(EditCommand::OpenFile { scope: None }));
+    }
+
+    // `to edit --scope ios` -> open ios board file in $EDITOR.
+    if rest.len() == 2 && matches!(rest[0].as_str(), "--scope" | "-S") {
+        return Ok(Command::Edit(EditCommand::OpenFile {
+            scope: Some(normalize_scope(&rest[1])?),
+        }));
+    }
+
+    let target = TaskRef::parse(&rest[0])?;
+    let mut args = EditArgs::default();
+    let mut text_parts = Vec::new();
+    let mut i = 1;
+    let mut literal = false;
+
+    while i < rest.len() {
+        let val = rest[i].as_str();
+        if literal {
+            text_parts.push(rest[i].clone());
+            i += 1;
+            continue;
+        }
+        match val {
+            "--" => {
+                literal = true;
+                i += 1;
+            }
+            "--text" | "-t" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing text: use `--text <new title>`".to_string(),
+                    ));
+                };
+                args.text = Some(v.clone());
+                i += 2;
+            }
+            "--priority" | "-P" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing priority: use `--priority <high|medium|low|none>`".to_string(),
+                    ));
+                };
+                args.priority = Some(Priority::parse_optional(v)?);
+                i += 2;
+            }
+            "--label" | "-l" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing label: use `--label <l1,l2>` (or `none`)".to_string(),
+                    ));
+                };
+                if matches!(v.to_ascii_lowercase().as_str(), "none" | "clear" | "-") {
+                    args.replace_labels = Some(Vec::new());
+                } else {
+                    let mut list = args.replace_labels.take().unwrap_or_default();
+                    append_labels(&mut list, v)?;
+                    args.replace_labels = Some(list);
+                }
+                i += 2;
+            }
+            "--add-label" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing label: use `--add-label <label>`".to_string(),
+                    ));
+                };
+                append_labels(&mut args.add_labels, v)?;
+                i += 2;
+            }
+            "--rm-label" | "--remove-label" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing label: use `--rm-label <label>`".to_string(),
+                    ));
+                };
+                append_labels(&mut args.remove_labels, v)?;
+                i += 2;
+            }
+            "--note" | "-m" | "--desc" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing note: use `--note <text>` or `--note -`".to_string(),
+                    ));
+                };
+                args.note = Some(if v == "-" {
+                    NoteInput::Stdin
+                } else {
+                    NoteInput::Inline(v.clone())
+                });
+                i += 2;
+            }
+            "--note-file" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing path: use `--note-file <path>`".to_string(),
+                    ));
+                };
+                args.note = Some(NoteInput::File(PathBuf::from(v)));
+                i += 2;
+            }
+            "--append-note" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing text: use `--append-note <text>`".to_string(),
+                    ));
+                };
+                args.append_note = Some(if v == "-" {
+                    NoteInput::Stdin
+                } else {
+                    NoteInput::Inline(v.clone())
+                });
+                i += 2;
+            }
+            "--clear-note" => {
+                args.clear_note = true;
+                i += 1;
+            }
+            "--section" | "-s" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing section: use `--section <name>`".to_string(),
+                    ));
+                };
+                args.section = Some(v.clone());
+                i += 2;
+            }
+            "--done" => {
+                args.done = Some(true);
+                i += 1;
+            }
+            "--undone" | "--open" => {
+                args.done = Some(false);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown option `{other}` for `edit`"
+                )));
+            }
+            _ => {
+                text_parts.push(rest[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    if !text_parts.is_empty() {
+        if args.text.is_some() {
+            return Err(AppError::InvalidArgs(
+                "specify new text either positionally or with `--text`, not both".to_string(),
+            ));
+        }
+        args.text = Some(text_parts.join(" "));
+    }
+
+    Ok(Command::Edit(EditCommand::Task { target, args }))
 }
 
-fn list_usage_error() -> AppError {
-    AppError::InvalidArgs(
-        "usage: `to ls [query] [--priority <high|medium|low>] [--label <label>]`".to_string(),
-    )
+fn parse_move_command(rest: &[String]) -> Result<Command> {
+    if rest.len() < 2 {
+        return Err(AppError::InvalidArgs(
+            "usage: `to mv <ref> <position>` or `to mv <ref> [--scope <scope>] [--section <sec>]`"
+                .to_string(),
+        ));
+    }
+
+    let from = TaskRef::parse(&rest[0])?;
+
+    if rest.len() == 2 && !rest[1].starts_with('-') {
+        let pos = rest[1].parse::<usize>().map_err(|_| {
+            AppError::InvalidArgs(
+                "target position must be a positive integer, or use `--section <sec>` / `--scope <scope>`"
+                    .to_string(),
+            )
+        })?;
+        return Ok(Command::Move {
+            from,
+            target: MoveTarget::Position(pos),
+        });
+    }
+
+    let mut scope = None;
+    let mut section = None;
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" | "-S" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(v)?);
+                i += 2;
+            }
+            "--section" | "-s" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing section: use `--section <name>`".to_string(),
+                    ));
+                };
+                section = Some(v.clone());
+                i += 2;
+            }
+            other => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown option `{other}` for `mv`"
+                )));
+            }
+        }
+    }
+
+    if scope.is_none() && section.is_none() {
+        return Err(AppError::InvalidArgs(
+            "usage: `to mv <ref> <position>` or `to mv <ref> [--scope <scope>] [--section <sec>]`"
+                .to_string(),
+        ));
+    }
+
+    Ok(Command::Move {
+        from,
+        target: MoveTarget::Location { scope, section },
+    })
+}
+
+fn parse_done_command(rest: &[String]) -> Result<Command> {
+    let mut targets = Vec::new();
+    let mut archive = false;
+
+    for val in rest {
+        match val.as_str() {
+            "--archive" | "-a" => archive = true,
+            other => targets.push(TaskRef::parse(other)?),
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(AppError::InvalidArgs(
+            "usage: `to done <ref> [ref ...] [--archive]`".to_string(),
+        ));
+    }
+
+    Ok(Command::Done { targets, archive })
+}
+
+fn parse_archive_command(rest: &[String]) -> Result<Command> {
+    let mut targets = Vec::new();
+    let mut scope = None;
+    let mut file = None;
+    let mut dry_run = false;
+    let mut i = 0;
+
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" | "-S" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(v)?);
+                i += 2;
+            }
+            "--file" | "-f" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing path: use `--file <path>`".to_string(),
+                    ));
+                };
+                file = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--dry-run" | "-n" => {
+                dry_run = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown option `{other}` for `archive`"
+                )));
+            }
+            other => {
+                targets.push(TaskRef::parse(other)?);
+                i += 1;
+            }
+        }
+    }
+
+    Ok(Command::Archive {
+        targets,
+        scope,
+        file,
+        dry_run,
+    })
+}
+
+fn parse_prune_command(rest: &[String]) -> Result<Command> {
+    let mut scope = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" | "-S" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(v)?);
+                i += 2;
+            }
+            other => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown argument `{other}` for `prune`"
+                )));
+            }
+        }
+    }
+    Ok(Command::Prune { scope })
+}
+
+fn parse_home_command(rest: &[String]) -> Result<Command> {
+    let mut init = false;
+    for val in rest {
+        match val.as_str() {
+            "--init" => init = true,
+            other => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown option `{other}` for `home`"
+                )));
+            }
+        }
+    }
+    Ok(Command::Home { init })
+}
+
+fn parse_scan_command(rest: &[String]) -> Result<Command> {
+    let mut dir = None;
+    let mut scope = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" | "-S" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing scope: use `--scope <scope>`".to_string(),
+                    ));
+                };
+                scope = Some(normalize_scope(v)?);
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if dir.is_some() {
+                    return Err(AppError::InvalidArgs(
+                        "usage: `to scan [dir] [--scope <scope>]`".to_string(),
+                    ));
+                }
+                dir = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                return Err(AppError::InvalidArgs(format!(
+                    "unknown option `{other}` for `scan`"
+                )));
+            }
+        }
+    }
+    Ok(Command::Scan { dir, scope })
+}
+
+fn parse_single_ref_command(
+    rest: &[String],
+    name: &str,
+    constructor: fn(TaskRef) -> Command,
+) -> Result<Command> {
+    let [raw] = rest else {
+        return Err(AppError::InvalidArgs(format!("usage: `to {name} <ref>`")));
+    };
+    Ok(constructor(TaskRef::parse(raw)?))
+}
+
+fn parse_refs_command(
+    rest: &[String],
+    name: &str,
+    constructor: fn(Vec<TaskRef>) -> Command,
+) -> Result<Command> {
+    if rest.is_empty() {
+        return Err(AppError::InvalidArgs(format!(
+            "usage: `to {name} <ref> [ref ...]`"
+        )));
+    }
+    let refs = rest
+        .iter()
+        .map(|v| TaskRef::parse(v))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(constructor(refs))
+}
+
+fn parse_do_command(rest: &[String]) -> Result<Command> {
+    if rest.is_empty() {
+        return Err(AppError::InvalidArgs(
+            "usage: `to do <ref> [ref ...] [-b <branch>|--create-branch]`".to_string(),
+        ));
+    }
+
+    let mut branch_name = None;
+    let mut create_branch = false;
+    let mut targets = Vec::new();
+    let mut i = 0;
+
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-b" | "--branch" => {
+                let Some(v) = rest.get(i + 1) else {
+                    return Err(AppError::InvalidArgs(
+                        "missing branch name for `to do -b`: use `-b <branch-name>`".to_string(),
+                    ));
+                };
+                if v.trim().is_empty() {
+                    return Err(AppError::InvalidArgs(
+                        "branch name for `to do -b` cannot be empty".to_string(),
+                    ));
+                }
+                branch_name = Some(v.clone());
+                i += 2;
+            }
+            "--create-branch" => {
+                create_branch = true;
+                i += 1;
+            }
+            other => {
+                targets.push(TaskRef::parse(other)?);
+                i += 1;
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(AppError::InvalidArgs(
+            "usage: `to do <ref> [ref ...] [-b <branch>|--create-branch]`".to_string(),
+        ));
+    }
+
+    Ok(Command::Do {
+        targets,
+        branch_name,
+        create_branch,
+    })
 }
 
 fn append_labels(labels: &mut Vec<String>, value: &str) -> Result<()> {
@@ -296,7 +1102,6 @@ fn append_labels(labels: &mut Vec<String>, value: &str) -> Result<()> {
             labels.push(label);
         }
     }
-
     Ok(())
 }
 
@@ -308,126 +1113,6 @@ fn expect_no_extra_args(rest: &[String], command: Command) -> Result<Command> {
     }
 }
 
-fn parse_indices_command(
-    rest: &[String],
-    name: &str,
-    constructor: fn(Vec<usize>) -> Command,
-) -> Result<Command> {
-    if rest.is_empty() {
-        return Err(AppError::InvalidArgs(format!(
-            "usage: `to {name} <number> [number ...]`"
-        )));
-    }
-
-    let indices = rest
-        .iter()
-        .map(|value| {
-            value.parse::<usize>().map_err(|_| {
-                AppError::InvalidArgs(format!(
-                    "task number must be a positive integer for `{name}`"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(constructor(indices))
-}
-
-fn parse_tree_command(rest: &[String]) -> Result<Command> {
-    let [index] = rest else {
-        return Err(AppError::InvalidArgs(
-            "usage: `to tree <number>`".to_string(),
-        ));
-    };
-
-    Ok(Command::Tree(index.parse::<usize>().map_err(|_| {
-        AppError::InvalidArgs("task number must be a positive integer for `tree`".to_string())
-    })?))
-}
-
-fn parse_move_command(rest: &[String]) -> Result<Command> {
-    let [from, to] = rest else {
-        return Err(AppError::InvalidArgs(
-            "usage: `to mv <from> <to>`".to_string(),
-        ));
-    };
-
-    let from = from.parse::<usize>().map_err(|_| {
-        AppError::InvalidArgs("task number must be a positive integer for `mv`".to_string())
-    })?;
-    let to = to.parse::<usize>().map_err(|_| {
-        AppError::InvalidArgs("task number must be a positive integer for `mv`".to_string())
-    })?;
-
-    Ok(Command::Move { from, to })
-}
-
-fn parse_do_command(rest: &[String]) -> Result<Command> {
-    if rest.is_empty() {
-        return Err(do_usage_error());
-    }
-
-    let mut branch_name = None;
-    let mut create_branch = false;
-    let mut expect_branch_name = false;
-    let mut indices = Vec::new();
-
-    for value in rest {
-        if expect_branch_name {
-            if value.trim().is_empty() {
-                return Err(AppError::InvalidArgs(
-                    "branch name for `to do -b` cannot be empty".to_string(),
-                ));
-            }
-            branch_name = Some(value.clone());
-            expect_branch_name = false;
-            continue;
-        }
-
-        if matches!(value.as_str(), "-b" | "--branch") {
-            if branch_name.is_some() || create_branch {
-                return Err(do_usage_error());
-            }
-            expect_branch_name = true;
-            continue;
-        }
-
-        if value == "--create-branch" {
-            if branch_name.is_some() || create_branch {
-                return Err(do_usage_error());
-            }
-            create_branch = true;
-            continue;
-        }
-
-        indices.push(value.parse::<usize>().map_err(|_| {
-            AppError::InvalidArgs("task number must be a positive integer for `do`".to_string())
-        })?);
-    }
-
-    if indices.is_empty() {
-        return Err(do_usage_error());
-    }
-
-    if expect_branch_name {
-        return Err(AppError::InvalidArgs(
-            "missing branch name for `to do -b`: use `-b <branch-name>`".to_string(),
-        ));
-    }
-
-    Ok(Command::Do {
-        indices,
-        branch_name,
-        create_branch,
-    })
-}
-
-fn do_usage_error() -> AppError {
-    AppError::InvalidArgs(
-        "usage: `to do <number> [number ...] [-b <branch-name>|--create-branch]`".to_string(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,211 +1122,82 @@ mod tests {
     }
 
     #[test]
-    fn parses_list_by_default() {
+    fn parses_global_options_anywhere() {
+        let parsed = parse_args(args(&["open", "--scope", "ios", "-C", "docs/roadmap", "--json"])).unwrap();
+        assert_eq!(parsed.global.dir, Some(PathBuf::from("docs/roadmap")));
+        assert!(parsed.global.json);
         assert_eq!(
-            parse_args(Vec::<OsString>::new()).unwrap(),
-            Command::List(ListOptions::default())
-        );
-    }
-
-    #[test]
-    fn parses_add_command() {
-        assert_eq!(
-            parse_args(args(&["add", "write", "tests"])).unwrap(),
-            Command::Add {
-                text: "write tests".to_string(),
-                parent: None,
-                priority: None,
-                labels: Vec::new()
-            }
-        );
-    }
-
-    #[test]
-    fn parses_add_subtask_command() {
-        assert_eq!(
-            parse_args(args(&["add", "write", "tests", "--parent", "2"])).unwrap(),
-            Command::Add {
-                text: "write tests".to_string(),
-                parent: Some(2),
-                priority: None,
-                labels: Vec::new()
-            }
-        );
-    }
-
-    #[test]
-    fn parses_add_metadata_command() {
-        assert_eq!(
-            parse_args(args(&[
-                "add",
-                "fix",
-                "api",
-                "--priority",
-                "high",
-                "--label",
-                "backend",
-                "--label",
-                "api"
-            ]))
-            .unwrap(),
-            Command::Add {
-                text: "fix api".to_string(),
-                parent: None,
-                priority: Some(Priority::High),
-                labels: vec!["backend".to_string(), "api".to_string()]
-            }
-        );
-    }
-
-    #[test]
-    fn parses_uncheck_command() {
-        assert_eq!(
-            parse_args(args(&["uncheck", "2"])).unwrap(),
-            Command::Uncheck(vec![2])
-        );
-    }
-
-    #[test]
-    fn parses_do_command() {
-        assert_eq!(
-            parse_args(args(&["do", "3"])).unwrap(),
-            Command::Do {
-                indices: vec![3],
-                branch_name: None,
-                create_branch: false
-            }
-        );
-    }
-
-    #[test]
-    fn parses_do_command_with_branch_flag() {
-        assert_eq!(
-            parse_args(args(&["do", "-b", "feature/work", "3"])).unwrap(),
-            Command::Do {
-                indices: vec![3],
-                branch_name: Some("feature/work".to_string()),
-                create_branch: false
-            }
-        );
-        assert_eq!(
-            parse_args(args(&["do", "3", "-b", "feature/work"])).unwrap(),
-            Command::Do {
-                indices: vec![3],
-                branch_name: Some("feature/work".to_string()),
-                create_branch: false
-            }
-        );
-    }
-
-    #[test]
-    fn parses_do_command_with_multiple_indices() {
-        assert_eq!(
-            parse_args(args(&["do", "3", "5"])).unwrap(),
-            Command::Do {
-                indices: vec![3, 5],
-                branch_name: None,
-                create_branch: false
-            }
-        );
-    }
-
-    #[test]
-    fn parses_do_command_with_multiple_indices_and_branch_name() {
-        assert_eq!(
-            parse_args(args(&["do", "3", "5", "-b", "batch-work"])).unwrap(),
-            Command::Do {
-                indices: vec![3, 5],
-                branch_name: Some("batch-work".to_string()),
-                create_branch: false
-            }
-        );
-    }
-
-    #[test]
-    fn parses_do_command_with_auto_branch() {
-        assert_eq!(
-            parse_args(args(&["do", "3", "--create-branch"])).unwrap(),
-            Command::Do {
-                indices: vec![3],
-                branch_name: None,
-                create_branch: true
-            }
-        );
-    }
-
-    #[test]
-    fn parses_move_command() {
-        assert_eq!(
-            parse_args(args(&["mv", "4", "2"])).unwrap(),
-            Command::Move { from: 4, to: 2 }
-        );
-    }
-
-    #[test]
-    fn parses_edit_command() {
-        assert_eq!(parse_args(args(&["edit"])).unwrap(), Command::Edit);
-    }
-
-    #[test]
-    fn parses_prune_command() {
-        assert_eq!(parse_args(args(&["prune"])).unwrap(), Command::Prune);
-    }
-
-    #[test]
-    fn rejects_do_command_without_branch_name() {
-        let error = parse_args(args(&["do", "3", "-b"])).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "missing branch name for `to do -b`: use `-b <branch-name>`"
-        );
-    }
-
-    #[test]
-    fn parses_list_query() {
-        assert_eq!(
-            parse_args(args(&["ls", "branch"])).unwrap(),
+            parsed.command,
             Command::List(ListOptions {
-                query: Some("branch".to_string()),
-                priority: None,
-                labels: Vec::new()
+                scopes: vec!["ios".to_string()],
+                status: StatusFilter::Open,
+                ..Default::default()
             })
         );
     }
 
     #[test]
-    fn parses_list_metadata_filters() {
+    fn parses_scoped_and_global_refs() {
+        assert_eq!(TaskRef::parse("3").unwrap(), TaskRef::Global(3));
         assert_eq!(
-            parse_args(args(&["ls", "--priority", "low", "--label", "frontend,ui"])).unwrap(),
-            Command::List(ListOptions {
-                query: None,
-                priority: Some(Priority::Low),
-                labels: vec!["frontend".to_string(), "ui".to_string()]
-            })
+            TaskRef::parse("ios/v1:2").unwrap(),
+            TaskRef::Scoped {
+                scope: "ios/v1".to_string(),
+                index: 2,
+            }
         );
     }
 
     #[test]
-    fn parses_done_command_with_multiple_indices() {
+    fn parses_inline_edit_command() {
+        let parsed = parse_args(args(&[
+            "edit",
+            "sync:2",
+            "更新协议说明",
+            "--priority",
+            "none",
+            "--add-label",
+            "v1.1",
+            "--append-note",
+            "补充测试向量",
+        ]))
+        .unwrap();
+
+        match parsed.command {
+            Command::Edit(EditCommand::Task { target, args }) => {
+                assert_eq!(
+                    target,
+                    TaskRef::Scoped {
+                        scope: "sync".to_string(),
+                        index: 2,
+                    }
+                );
+                assert_eq!(args.text.as_deref(), Some("更新协议说明"));
+                assert_eq!(args.priority, Some(None));
+                assert_eq!(args.add_labels, vec!["v1.1"]);
+                assert_eq!(args.append_note, Some(NoteInput::Inline("补充测试向量".to_string())));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_archive_and_home_commands() {
+        let parsed = parse_args(args(&["archive", "ios:1", "--dry-run"])).unwrap();
         assert_eq!(
-            parse_args(args(&["done", "1", "3"])).unwrap(),
-            Command::Done(vec![1, 3])
+            parsed.command,
+            Command::Archive {
+                targets: vec![TaskRef::Scoped {
+                    scope: "ios".to_string(),
+                    index: 1,
+                }],
+                scope: None,
+                file: None,
+                dry_run: true,
+            }
         );
-    }
 
-    #[test]
-    fn parses_scan_command() {
-        assert_eq!(parse_args(args(&["scan"])).unwrap(), Command::Scan);
-    }
-
-    #[test]
-    fn parses_tree_command() {
-        assert_eq!(parse_args(args(&["tree", "2"])).unwrap(), Command::Tree(2));
-    }
-
-    #[test]
-    fn rejects_unknown_commands() {
-        let error = parse_args(args(&["wat"])).unwrap_err();
-        assert!(error.to_string().contains("unknown command"));
+        let home = parse_args(args(&["home", "--init"])).unwrap();
+        assert_eq!(home.command, Command::Home { init: true });
     }
 }

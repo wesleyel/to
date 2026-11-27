@@ -9,7 +9,7 @@ pub enum AppError {
     Io(io::Error),
     InvalidArgs(String),
     TodoNotFound(PathBuf),
-    AlreadyInitialized(PathBuf),
+    InvalidTargetDir(PathBuf),
     InvalidTaskIndex { index: usize, len: usize },
     MalformedTodoLine { line: usize, content: String },
     NotGitRepository(PathBuf),
@@ -25,18 +25,23 @@ impl Display for AppError {
             Self::InvalidArgs(message) => write!(f, "{message}"),
             Self::TodoNotFound(path) => write!(
                 f,
-                "no `.todo` file found from {} upward; run `to init` in your project root",
+                "no `TODO.md` (or `.to` pointer) found from {} upward; run `to init [dir]` or pass `-C <dir>`",
                 path.display()
             ),
-            Self::AlreadyInitialized(path) => {
-                write!(f, "a `.todo` file already exists at {}", path.display())
-            }
+            Self::InvalidTargetDir(path) => write!(
+                f,
+                "target directory does not exist or is not a directory: {}",
+                path.display()
+            ),
             Self::InvalidTaskIndex { index, len } => {
-                write!(f, "task {index} is out of range; expected a number between 1 and {len}")
+                write!(
+                    f,
+                    "task {index} is out of range; expected a number between 1 and {len}"
+                )
             }
             Self::MalformedTodoLine { line, content } => write!(
                 f,
-                "invalid `.todo` format on line {line}: expected `[ ] task` or `[x] task`, got `{content}`"
+                "invalid `TODO.md` format on line {line}: `{content}`"
             ),
             Self::NotGitRepository(path) => write!(
                 f,

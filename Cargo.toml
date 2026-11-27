@@ -1,8 +1,8 @@
 [package]
 name = "tto"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
-description = "`to` is a small Rust CLI for project-scoped TODO lists. It walks up from your current working directory, finds the nearest `.todo` file, and operates on that task list automatically."
+description = "`to` is a zero-dependency Rust CLI for Markdown project and roadmap TODO boards (`TODO.md`), supporting nested scopes, multi-line notes, archiving, GitHub Wiki sync, and JSON output for AI agents."
 license = "MIT"
 repository = "https://github.com/thetanav/to"
 readme = "README.md"

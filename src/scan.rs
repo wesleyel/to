@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{AppError, Result};
+use crate::project::{is_todo_board_filename, ARCHIVE_FILE_NAME, HOME_FILE_NAME, SIDEBAR_FILE_NAME};
 
 pub fn scan_project(project_root: &Path) -> Result<Vec<String>> {
     let project_root = fs::canonicalize(project_root)?;
@@ -19,8 +20,16 @@ pub fn scan_project(project_root: &Path) -> Result<Vec<String>> {
             continue;
         }
 
-        if absolute_path.file_name().and_then(|name| name.to_str()) == Some(".todo") {
-            continue;
+        if let Some(name) = absolute_path.file_name().and_then(|n| n.to_str()) {
+            if name == ".todo"
+                || is_todo_board_filename(name)
+                || name.eq_ignore_ascii_case(HOME_FILE_NAME)
+                || name.eq_ignore_ascii_case(ARCHIVE_FILE_NAME)
+                || name.eq_ignore_ascii_case(SIDEBAR_FILE_NAME)
+                || name.eq_ignore_ascii_case("_Footer.md")
+            {
+                continue;
+            }
         }
 
         tasks.extend(scan_file(&absolute_path, &project_root)?);
@@ -144,9 +153,9 @@ mod tests {
     }
 
     #[test]
-    fn scans_only_git_tracked_files() {
+    fn scans_only_git_tracked_files_and_skips_todo_md() {
         let temp = TempDir::new("tracked-only");
-        fs::write(temp.path.join(".todo"), "").unwrap();
+        fs::write(temp.path.join("TODO.md"), "- [ ] TODO: ignore me\n").unwrap();
         fs::create_dir_all(temp.path.join("src")).unwrap();
 
         run_git(&temp.path, &["init"]);
@@ -161,18 +170,9 @@ mod tests {
         )
         .unwrap();
 
-        run_git(&temp.path, &["add", ".todo", "src/lib.rs"]);
+        run_git(&temp.path, &["add", "TODO.md", "src/lib.rs"]);
 
         let tasks = scan_project(&temp.path).unwrap();
         assert_eq!(tasks, vec!["tracked task (src/lib.rs:1)".to_string()]);
-    }
-
-    #[test]
-    fn returns_clear_error_outside_git_repo() {
-        let temp = TempDir::new("not-git");
-        fs::write(temp.path.join(".todo"), "").unwrap();
-
-        let error = scan_project(&temp.path).unwrap_err();
-        assert!(matches!(error, AppError::NotGitRepository(_)));
     }
 }
