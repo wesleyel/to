@@ -60,18 +60,13 @@ pub struct Task {
     pub section: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum NoteEdit {
+    #[default]
     Keep,
     Set(Vec<String>),
     Append(Vec<String>),
     Clear,
-}
-
-impl Default for NoteEdit {
-    fn default() -> Self {
-        Self::Keep
-    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -850,7 +845,7 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
 
 fn parse_task_line(line: &str) -> Option<(usize, bool, &str)> {
     let leading_spaces = count_leading_spaces(line);
-    if leading_spaces % 2 != 0 {
+    if !leading_spaces.is_multiple_of(2) {
         return None;
     }
     let indent = leading_spaces / 2;
@@ -984,11 +979,7 @@ fn parse_task_metadata(text: &str) -> Result<(String, Option<Priority>, Vec<Stri
     let mut priority = None;
     let mut labels = Vec::new();
 
-    loop {
-        let Some(last) = words.last().copied() else {
-            break;
-        };
-
+    while let Some(last) = words.last().copied() {
         if let Some(label) = last.strip_prefix('#') {
             if is_valid_inline_label(label) {
                 labels.push(clean_label(label)?);

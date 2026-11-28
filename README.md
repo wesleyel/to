@@ -1,8 +1,8 @@
 # `to`
 
-Release 0.2.0.
+Release 0.2.1.
 
-`to` is a zero-dependency Rust CLI for Markdown project and roadmap task boards (`TODO.md`), built for both humans and AI coding agents. It supports nested directory scopes, Markdown sections, subtasks, multi-line notes (including fenced code blocks), date-grouped archiving (`Archive.md`), automatic GitHub Wiki sync (`Home.md` / `_Sidebar.md`), and machine-readable `--json` output.
+`to` is a fast Rust CLI for Markdown project and roadmap task boards (`TODO.md`), built for both humans and AI coding agents. It supports nested directory scopes, Markdown sections, subtasks, multi-line notes (including fenced code blocks), date-grouped archiving (`Archive.md`), automatic GitHub Wiki sync (`Home.md` / `_Sidebar.md`), and machine-readable `--json` output.
 
 ## Install
 
@@ -72,14 +72,14 @@ Tasks can be addressed by either:
 ### Commands
 
 ```bash
-# Inspect & navigate
+# Inspect & navigate (pass `--help` to any subcommand for detailed options)
 to                                            # List all tasks across scopes
 to ls [query] [--scope <scope>] [--section <sec>] [--priority <high|medium|low>] \
               [--label <label>] [--open|--hide-done|--done|--all] [--notes]
 to open [query] [filters...]                  # Shortcut for `to ls --open`
 to show <ref>                                 # Full task details, notes, and subtasks
 to tree <ref>                                 # Task subtree with notes
-to next [--scope <scope>]                     # First unfinished task
+to next [--scope <scope>] [--section <sec>] [--priority <p>] [--label <l>]
 to scopes                                     # List all discovered scopes with counts
 to root                                       # Print resolved root and board files
 
@@ -87,17 +87,19 @@ to root                                       # Print resolved root and board fi
 to init [dir] [--scope <nested/path>]         # Initialize TODO.md (zero side effects)
 to add "title" [--scope <scope>] [--parent <ref>] [--section <sec>] \
                [--priority <high|medium|low>] [--label <label>] \
-               [--note <text> | --note-file <path>] [--done]
+               [--note|--update-note <text> | --note-file <path>] [--done]
 to edit [<ref>] ["new title"] [--text <t>] [--priority <high|medium|low|none>] \
         [--label <l1,l2>] [--add-label <l>] [--rm-label <l>] \
-        [--note <text> | --note-file <path>] [--append-note <text>] [--clear-note] \
+        [--note|--update-note <text> | --note-file <path>] \
+        [--append-note <text> | --append-note-file <path>] [--clear-note] \
         [--section <sec>] [--done | --undone]
+to note <ref> [text] [-a|--append] [-f|--file <path>] [-c|--clear]
 to edit [--scope <scope>]                     # Open board file in $EDITOR
 to mv <ref> <position>                        # Reorder within board
 to mv <ref> [--scope <scope>] [--section <sec>]  # Move across sections or scopes
 
 # Complete, archive & clean up
-to done <ref> [ref ...] [--archive]           # Mark completed (optionally archive immediately)
+to done <ref> [ref ...] [--archive] [--update-note <text> | --append-note <text>]
 to uncheck <ref> [ref ...]                    # Reopen task(s) (alias: reopen)
 to rm <ref> [ref ...]                         # Remove task(s) with subtasks and notes
 to archive [ref ...] [--scope <scope>] [--file <path>] [--dry-run]

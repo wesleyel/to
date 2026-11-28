@@ -1,4 +1,4 @@
-/// Minimal zero-dependency JSON builder for Agent-friendly `--json` output.
+//! Minimal JSON builder for agent-friendly `--json` output.
 
 pub fn escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

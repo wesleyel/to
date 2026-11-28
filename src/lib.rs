@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use cli::{
-    Command, EditArgs, EditCommand, GlobalOptions, ListOptions, MoveTarget, NoteInput, ParsedCli,
-    StatusFilter, TaskRef,
+    Command, EditArgs, EditCommand, GlobalOptions, ListOptions, MoveTarget, NextOptions,
+    NoteAction, NoteInput, ParsedCli, StatusFilter, TaskRef,
 };
 pub use error::{AppError, Result};
 use project::{
@@ -215,8 +215,8 @@ where
     } = parsed.global;
 
     match parsed.command {
-        Command::Help => {
-            writer.write_all(cli::HELP_TEXT.as_bytes())?;
+        Command::Help(help_text) => {
+            writer.write_all(help_text.as_bytes())?;
         }
         Command::Init { dir, scope } => {
             let target = dir.as_deref().or(explicit_dir.as_deref());
@@ -283,8 +283,8 @@ where
                     let (board_idx, local_idx) = ws.resolve_ref(&target)?;
                     write_task_tree(writer, &ws, board_idx, local_idx, json_out, use_color)?;
                 }
-                Command::Next { scope } => {
-                    write_next_task(writer, &ws, scope.as_deref(), json_out, use_color)?;
+                Command::Next(options) => {
+                    write_next_task(writer, &ws, &options, json_out, use_color)?;
                 }
                 Command::Add {
                     text,
@@ -303,6 +303,20 @@ where
 
                     let (board_idx, local_idx) = if let Some(parent_ref) = parent {
                         let (b_idx, p_idx) = ws.resolve_ref(&parent_ref)?;
+                        if let Some(ref explicit_scope) = scope {
+                            let parent_scope = &ws.boards[b_idx].info.scope;
+                            if !parent_scope.eq_ignore_ascii_case(explicit_scope) {
+                                return Err(AppError::InvalidArgs(format!(
+                                    "parent task lives in scope `{parent_scope}`, which conflicts with `--scope {explicit_scope}`"
+                                )));
+                            }
+                        }
+                        if section.is_some() {
+                            return Err(AppError::InvalidArgs(
+                                "cannot combine `--parent` with `--section` (subtasks inherit their parent's section)"
+                                    .to_string(),
+                            ));
+                        }
                         let new_idx = ws.boards[b_idx].list.add_child_with_details(
                             p_idx, text, priority, labels, notes, done,
                         )?;
@@ -468,13 +482,30 @@ where
                         )?;
                     }
                 }
-                Command::Done { targets, archive } => {
+                Command::Done {
+                    targets,
+                    archive,
+                    note_action,
+                } => {
                     let resolved = resolve_unique_refs(&ws, &targets)?;
+                    let note_edit = resolve_note_action(cwd, note_action)?;
                     let mut completed = Vec::new();
                     let mut dirty_boards = HashSet::new();
 
                     for &(b_idx, local_idx) in &resolved {
-                        let task_text = ws.boards[b_idx].list.mark_done(local_idx)?.render_text();
+                        if !matches!(note_edit, NoteEdit::Keep) {
+                            ws.boards[b_idx].list.edit_task(
+                                local_idx,
+                                EditPatch {
+                                    note: note_edit.clone(),
+                                    done: Some(true),
+                                    ..Default::default()
+                                },
+                            )?;
+                        } else {
+                            ws.boards[b_idx].list.mark_done(local_idx)?;
+                        }
+                        let task_text = ws.boards[b_idx].list.task(local_idx)?.render_text();
                         let ref_str = ws.format_ref(b_idx, local_idx);
                         completed.push((b_idx, local_idx, ref_str, task_text));
                         dirty_boards.insert(b_idx);
@@ -539,13 +570,29 @@ where
                         }
                     }
                 }
-                Command::Uncheck(targets) => {
+                Command::Uncheck {
+                    targets,
+                    note_action,
+                } => {
                     let resolved = resolve_unique_refs(&ws, &targets)?;
+                    let note_edit = resolve_note_action(cwd, note_action)?;
                     let mut unchecked = Vec::new();
                     let mut dirty_boards = HashSet::new();
 
                     for &(b_idx, local_idx) in &resolved {
-                        let task_text = ws.boards[b_idx].list.mark_undone(local_idx)?.render_text();
+                        if !matches!(note_edit, NoteEdit::Keep) {
+                            ws.boards[b_idx].list.edit_task(
+                                local_idx,
+                                EditPatch {
+                                    note: note_edit.clone(),
+                                    done: Some(false),
+                                    ..Default::default()
+                                },
+                            )?;
+                        } else {
+                            ws.boards[b_idx].list.mark_undone(local_idx)?;
+                        }
+                        let task_text = ws.boards[b_idx].list.task(local_idx)?.render_text();
                         let ref_str = ws.format_ref(b_idx, local_idx);
                         unchecked.push((ref_str, task_text));
                         dirty_boards.insert(b_idx);
@@ -913,7 +960,7 @@ where
                         )?;
                     }
                 }
-                Command::Help | Command::Init { .. } => unreachable!("handled above"),
+                Command::Help(_) | Command::Init { .. } => unreachable!("handled above"),
             }
         }
     }
@@ -947,16 +994,21 @@ fn resolve_note_input(cwd: &Path, input: &NoteInput) -> Result<String> {
     }
 }
 
+fn resolve_note_action(cwd: &Path, action: Option<NoteAction>) -> Result<NoteEdit> {
+    match action {
+        None => Ok(NoteEdit::Keep),
+        Some(NoteAction::Clear) => Ok(NoteEdit::Clear),
+        Some(NoteAction::Set(input)) => {
+            Ok(NoteEdit::Set(split_note_text(&resolve_note_input(cwd, &input)?)))
+        }
+        Some(NoteAction::Append(input)) => Ok(NoteEdit::Append(split_note_text(
+            &resolve_note_input(cwd, &input)?,
+        ))),
+    }
+}
+
 fn build_edit_patch(cwd: &Path, args: EditArgs) -> Result<EditPatch> {
-    let note = if args.clear_note {
-        NoteEdit::Clear
-    } else if let Some(input) = args.note {
-        NoteEdit::Set(split_note_text(&resolve_note_input(cwd, &input)?))
-    } else if let Some(input) = args.append_note {
-        NoteEdit::Append(split_note_text(&resolve_note_input(cwd, &input)?))
-    } else {
-        NoteEdit::Keep
-    };
+    let note = resolve_note_action(cwd, args.note_action)?;
 
     Ok(EditPatch {
         text: args.text,
@@ -1430,17 +1482,73 @@ fn write_task_tree<W: Write>(
 fn write_next_task<W: Write>(
     writer: &mut W,
     ws: &Workspace,
-    scope: Option<&str>,
+    options: &NextOptions,
     json_out: bool,
     use_color: bool,
 ) -> Result<()> {
+    let scope = options.scope.as_deref();
+    if let Some(s) = scope {
+        if ws.find_board_by_scope(s).is_none() {
+            return Err(AppError::InvalidArgs(format!(
+                "unknown scope `{s}`; run `to scopes` to see available scopes"
+            )));
+        }
+    }
+
+    let sec_filter = options.section.as_deref().map(|s| s.to_lowercase());
+    let has_extra_filters =
+        sec_filter.is_some() || options.priority.is_some() || !options.labels.is_empty();
+
     for (board_idx, board) in ws.boards.iter().enumerate() {
         if let Some(s) = scope {
             if !board.info.scope.eq_ignore_ascii_case(s) {
                 continue;
             }
         }
-        if let Some((local_idx, task)) = board.list.next_open_task() {
+        if !has_extra_filters {
+            if let Some((local_idx, task)) = board.list.next_open_task() {
+                if json_out {
+                    writeln!(writer, "{}", task_to_json(ws, board_idx, local_idx, task))?;
+                } else {
+                    let r = ws.format_ref(board_idx, local_idx);
+                    writeln!(
+                        writer,
+                        "{} {r}. {}",
+                        styled(use_color, "33", "Next task:"),
+                        task.render_text()
+                    )?;
+                    if let Some(first_note) = task.notes.first() {
+                        writeln!(writer, "  {}", styled(use_color, "90", first_note))?;
+                    }
+                }
+                return Ok(());
+            }
+            continue;
+        }
+        for (i, task) in board.list.tasks().iter().enumerate() {
+            if task.done {
+                continue;
+            }
+            if let Some(ref sf) = sec_filter {
+                let matches_sec = task
+                    .section
+                    .as_deref()
+                    .map(|ts| ts.to_lowercase().contains(sf))
+                    .unwrap_or(false);
+                if !matches_sec {
+                    continue;
+                }
+            }
+            if let Some(p) = options.priority {
+                if task.priority != Some(p) {
+                    continue;
+                }
+            }
+            if !options.labels.iter().all(|l| task.labels.contains(l)) {
+                continue;
+            }
+
+            let local_idx = i + 1;
             if json_out {
                 writeln!(writer, "{}", task_to_json(ws, board_idx, local_idx, task))?;
             } else {
@@ -1461,6 +1569,8 @@ fn write_next_task<W: Write>(
 
     if json_out {
         writeln!(writer, "null")?;
+    } else if has_extra_filters {
+        writeln!(writer, "No matching open tasks.")?;
     } else {
         writeln!(
             writer,
@@ -1566,8 +1676,27 @@ fn open_in_editor(path: &Path) -> Result<()> {
     let editor = env::var_os("EDITOR")
         .or_else(|| env::var_os("VISUAL"))
         .ok_or_else(|| {
-            AppError::InvalidArgs("set $EDITOR (or $VISUAL) to use `to edit`".to_string())
+            AppError::InvalidArgs(
+                "set $EDITOR (or $VISUAL) for interactive editing, or pass CLI flags like `--text`, `--update-note`, `--append-note` (run `to edit --help`)"
+                    .to_string(),
+            )
         })?;
+
+    let editor_str = editor.to_string_lossy();
+    let bin_name = Path::new(editor_str.split_whitespace().next().unwrap_or(""))
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if (!io::stdin().is_terminal() || !io::stdout().is_terminal())
+        && matches!(
+            bin_name,
+            "vi" | "vim" | "nvim" | "view" | "nano" | "pico" | "emacs" | "hx" | "helix" | "micro" | "kak"
+        )
+    {
+        return Err(AppError::InvalidArgs(format!(
+            "cannot open interactive editor `{bin_name}` without a TTY; pass CLI flags like `to edit <ref> --text ...` or `--update-note ...` (run `to edit --help`)"
+        )));
+    }
 
     let status = ProcessCommand::new(&editor)
         .arg(path)
@@ -1835,5 +1964,73 @@ mod tests {
         assert!(ios_md.contains("  epic note"));
         assert!(ios_md.contains("  - [ ] Child A1"));
         assert!(ios_md.contains("    child note"));
+    }
+
+    #[test]
+    fn add_help_prints_usage_and_never_creates_help_task() {
+        let temp = TempDir::new("add-help-safe");
+        // Works even before `to init`
+        let help_before_init = run_cli(&temp.path, &["add", "--help"]).unwrap();
+        assert!(help_before_init.contains("Usage: to add"));
+
+        // Works after `to init` without mutating `TODO.md`
+        run_cli(&temp.path, &["init"]).unwrap();
+        let before = fs::read_to_string(temp.path.join("TODO.md")).unwrap();
+        let help_out = run_cli(&temp.path, &["add", "--help"]).unwrap();
+        assert!(help_out.contains("Usage: to add"));
+        let after = fs::read_to_string(temp.path.join("TODO.md")).unwrap();
+        assert_eq!(before, after);
+        assert!(!after.contains("--help"));
+    }
+
+    #[test]
+    fn update_note_workflows_across_edit_note_and_done() {
+        let temp = TempDir::new("update-note-e2e");
+        run_cli(&temp.path, &["init"]).unwrap();
+        run_cli(
+            &temp.path,
+            &["add", "Parser migration", "--note", "old note"],
+        )
+        .unwrap();
+
+        // 1. `to edit <ref> --update-note` replaces the note cleanly (including hyphen bullets)
+        run_cli(
+            &temp.path,
+            &[
+                "edit",
+                "1",
+                "--update-note",
+                "- switched to clap\n- subcommand --help works",
+            ],
+        )
+        .unwrap();
+        let show1 = run_cli(&temp.path, &["show", "1"]).unwrap();
+        assert!(!show1.contains("old note"));
+        assert!(show1.contains("- switched to clap"));
+        assert!(show1.contains("- subcommand --help works"));
+
+        // 2. `to note <ref> --append` appends to existing note
+        run_cli(&temp.path, &["note", "1", "--append", "- tests added"]).unwrap();
+        let show2 = run_cli(&temp.path, &["show", "1"]).unwrap();
+        assert!(show2.contains("- switched to clap"));
+        assert!(show2.contains("- tests added"));
+
+        // 3. `to done <ref> --update-note ... --archive` updates note and archives it
+        run_cli(
+            &temp.path,
+            &[
+                "done",
+                "1",
+                "--update-note",
+                "Shipped and verified.",
+                "--archive",
+            ],
+        )
+        .unwrap();
+
+        let archive = fs::read_to_string(temp.path.join("Archive.md")).unwrap();
+        assert!(archive.contains("- [x] Parser migration"));
+        assert!(archive.contains("  Shipped and verified."));
+        assert!(!archive.contains("switched to clap"));
     }
 }

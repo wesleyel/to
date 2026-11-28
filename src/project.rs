@@ -74,6 +74,7 @@ pub fn normalize_scope(raw: &str) -> Result<String> {
 /// - `root` -> `<root>/TODO.md`
 /// - `ios` -> `<root>/ios/TODO-ios.md`
 /// - `ios/v1` -> `<root>/ios/v1/TODO-ios-v1.md`
+///
 /// Using `TODO-<slug>.md` guarantees unique filenames across nested directories (GitHub Wiki safe).
 pub fn board_path_for_scope(root: &Path, scope: &str) -> Result<PathBuf> {
     let scope = normalize_scope(scope)?;

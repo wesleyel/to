@@ -470,7 +470,7 @@ fn partition_section_trees<'a>(
     (open_trees, done_trees)
 }
 
-fn partition_all_trees<'a>(list: &'a TodoList) -> (Vec<Vec<&'a Task>>, Vec<Vec<&'a Task>>) {
+fn partition_all_trees(list: &TodoList) -> (Vec<Vec<&Task>>, Vec<Vec<&Task>>) {
     let mut open_trees = Vec::new();
     let mut done_trees = Vec::new();
     let tasks = list.tasks();
@@ -708,7 +708,7 @@ mod tests {
         let ios_dir = temp.path.join("ios");
         fs::create_dir_all(&ios_dir).unwrap();
         let ios_todo = ios_dir.join("TODO-ios.md");
-        fs::write(&ios_dir.join("iOS-Cross-Platform.md"), "# iOS 原生版\n").unwrap();
+        fs::write(ios_dir.join("iOS-Cross-Platform.md"), "# iOS 原生版\n").unwrap();
 
         let list = TodoList::parse(
             "# iOS TODO\n\n- [ ] 真机测试 @high #ios\n  详细说明\n- [x] 模拟器验收\n",
