@@ -286,6 +286,7 @@ impl TodoList {
             .filter(|s| !s.is_empty())
     }
 
+    #[cfg(test)]
     pub fn sections(&self) -> &[String] {
         &self.sections
     }
@@ -784,24 +785,6 @@ impl Task {
         text
     }
 
-    /// Render text safely for public GitHub Wiki pages (backtick metadata so `@high` never pings users).
-    pub fn render_wiki_text(&self) -> String {
-        let mut text = self.text.clone();
-
-        if let Some(priority) = self.priority {
-            text.push_str(" `");
-            text.push_str(priority.as_str());
-            text.push('`');
-        }
-
-        for label in &self.labels {
-            text.push_str(" `#");
-            text.push_str(label);
-            text.push('`');
-        }
-
-        text
-    }
 }
 
 pub fn write_task_markdown(out: &mut String, task: &Task, indent: usize) {

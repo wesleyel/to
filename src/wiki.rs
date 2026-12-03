@@ -285,13 +285,9 @@ fn render_home_block(root: &Path, boards: &[BoardSnapshot<'_>]) -> String {
         }
     }
 
-    if single_root {
-        render_single_board_for_home(&mut out, boards[0].list);
-    } else {
-        for (idx, board) in boards.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
+    // Home only summarizes: the tasks themselves live on their board pages.
+    if !single_root {
+        for board in boards {
             render_scoped_board_for_home(&mut out, root, board);
         }
     }
@@ -322,62 +318,6 @@ fn render_home_block(root: &Path, boards: &[BoardSnapshot<'_>]) -> String {
     out
 }
 
-fn render_single_board_for_home(out: &mut String, list: &TodoList) {
-    let mut done_groups: Vec<Vec<&Task>> = Vec::new();
-    let sections: Vec<Option<&str>> = if list.sections().is_empty() {
-        vec![None]
-    } else {
-        let mut s = Vec::new();
-        if list.tasks().iter().any(|t| t.section.is_none()) {
-            s.push(None);
-        }
-        for sec in list.sections() {
-            s.push(Some(sec.as_str()));
-        }
-        s
-    };
-
-    let mut wrote_any_section = false;
-    for sec in sections {
-        let (open_trees, completed_trees) = partition_section_trees(list, sec);
-        done_groups.extend(completed_trees);
-
-        if open_trees.is_empty() {
-            continue;
-        }
-        if wrote_any_section {
-            out.push('\n');
-        }
-        wrote_any_section = true;
-
-        if let Some(sec_name) = sec {
-            out.push_str("## ");
-            out.push_str(sec_name);
-            out.push_str("\n\n");
-        }
-        for tree in open_trees {
-            for task in tree {
-                write_wiki_task_markdown(out, task, task.indent);
-            }
-        }
-    }
-
-    if !done_groups.is_empty() {
-        if wrote_any_section {
-            out.push('\n');
-        }
-        let done_count = done_groups.len();
-        out.push_str("<details>\n");
-        out.push_str(&format!("<summary>已完成（{done_count} 项）</summary>\n\n"));
-        for tree in done_groups {
-            for task in tree {
-                write_wiki_task_markdown(out, task, task.indent);
-            }
-        }
-        out.push_str("\n</details>\n");
-    }
-}
-
 fn render_scoped_board_for_home(out: &mut String, root: &Path, board: &BoardSnapshot<'_>) {
     let heading = board
         .list
@@ -393,121 +333,18 @@ fn render_scoped_board_for_home(out: &mut String, root: &Path, board: &BoardSnap
     let open_count = board.list.tasks().iter().filter(|t| !t.done).count();
     let done_count = board.list.tasks().iter().filter(|t| t.done).count();
 
-    out.push_str(&format!("## {heading}\n\n"));
-
-    let mut meta_parts = vec![format!("待办：[{board_page}]({board_page})（未完成 {open_count} / 已完成 {done_count}）")];
+    out.push_str(&format!(
+        "- {heading}：[{board_page}]({board_page})（未完成 {open_count} / 已完成 {done_count}）"
+    ));
     if !sibling_docs.is_empty() {
         let links = sibling_docs
             .iter()
             .map(|(title, page)| format!("[{title}]({page})"))
             .collect::<Vec<_>>()
             .join(" · ");
-        meta_parts.push(format!("文档：{links}"));
+        out.push_str(&format!(" · 文档：{links}"));
     }
-    out.push_str(&format!("{}\n\n", meta_parts.join(" · ")));
-
-    let (open_trees, done_trees) = partition_all_trees(board.list);
-
-    if open_trees.is_empty() {
-        out.push_str("_当前无未完成事项。_\n");
-    } else {
-        let mut last_section: Option<&str> = None;
-        for tree in &open_trees {
-            let sec = tree[0].section.as_deref();
-            if sec != last_section {
-                if let Some(sec_name) = sec {
-                    if last_section.is_some() {
-                        out.push('\n');
-                    }
-                    out.push_str(&format!("### {sec_name}\n\n"));
-                }
-                last_section = sec;
-            }
-            for task in tree {
-                write_wiki_task_markdown(out, task, task.indent);
-            }
-        }
-    }
-
-    if !done_trees.is_empty() {
-        out.push('\n');
-        out.push_str("<details>\n");
-        out.push_str(&format!(
-            "<summary>已完成记录（{} 项）</summary>\n\n",
-            done_trees.len()
-        ));
-        for tree in done_trees {
-            for task in tree {
-                write_wiki_task_markdown(out, task, task.indent);
-            }
-        }
-        out.push_str("\n</details>\n");
-    }
-}
-
-fn partition_section_trees<'a>(
-    list: &'a TodoList,
-    section: Option<&str>,
-) -> (Vec<Vec<&'a Task>>, Vec<Vec<&'a Task>>) {
-    let mut open_trees = Vec::new();
-    let mut done_trees = Vec::new();
-    let tasks = list.tasks();
-    let mut i = 0;
-    while i < tasks.len() {
-        if tasks[i].section.as_deref() != section {
-            i += 1;
-            continue;
-        }
-        let end = list.subtree_end(i);
-        let slice: Vec<&Task> = tasks[i..end].iter().collect();
-        if slice.iter().all(|t| t.done) {
-            done_trees.push(slice);
-        } else {
-            open_trees.push(slice);
-        }
-        i = end;
-    }
-    (open_trees, done_trees)
-}
-
-fn partition_all_trees(list: &TodoList) -> (Vec<Vec<&Task>>, Vec<Vec<&Task>>) {
-    let mut open_trees = Vec::new();
-    let mut done_trees = Vec::new();
-    let tasks = list.tasks();
-    let mut i = 0;
-    while i < tasks.len() {
-        let end = list.subtree_end(i);
-        let slice: Vec<&Task> = tasks[i..end].iter().collect();
-        if slice.iter().all(|t| t.done) {
-            done_trees.push(slice);
-        } else {
-            open_trees.push(slice);
-        }
-        i = end;
-    }
-    (open_trees, done_trees)
-}
-
-fn write_wiki_task_markdown(out: &mut String, task: &Task, indent: usize) {
-    let marker = if task.done { "- [x]" } else { "- [ ]" };
-    for _ in 0..indent {
-        out.push_str("  ");
-    }
-    out.push_str(marker);
-    out.push(' ');
-    out.push_str(&task.render_wiki_text());
     out.push('\n');
-
-    let note_prefix = "  ".repeat(indent + 1);
-    for note_line in &task.notes {
-        if note_line.is_empty() {
-            out.push('\n');
-        } else {
-            out.push_str(&note_prefix);
-            out.push_str(note_line);
-            out.push('\n');
-        }
-    }
 }
 
 fn find_sibling_design_docs(root: &Path, board: &BoardInfo) -> Vec<(String, String)> {
@@ -728,10 +565,9 @@ mod tests {
         assert!(updated.contains("## 维护约定\n保留。"));
         assert!(!updated.contains("旧内容"));
         assert!(updated.contains("[iOS 原生版](iOS-Cross-Platform)"));
-        assert!(updated.contains("- [ ] 真机测试 `high` `#ios`"));
-        assert!(updated.contains("  详细说明"));
-        assert!(updated.contains("<summary>已完成记录（1 项）</summary>"));
-        assert!(updated.contains("- [x] 模拟器验收"));
+        assert!(updated.contains("[TODO-ios](TODO-ios)（未完成 1 / 已完成 1）"));
+        assert!(!updated.contains("真机测试"));
+        assert!(!updated.contains("模拟器验收"));
     }
 
     #[test]

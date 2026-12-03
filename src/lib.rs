@@ -1921,9 +1921,9 @@ mod tests {
 
         // 7. Home.md was auto-synced!
         let home = fs::read_to_string(wiki.join("Home.md")).unwrap();
-        assert!(home.contains("CloudKit Mac + iPhone 真机联调"));
-        assert!(home.contains("<summary>已完成记录（1 项）</summary>"));
-        assert!(home.contains("UIKit 大纲页落地"));
+        assert!(home.contains("（未完成 1 / 已完成 1）"));
+        assert!(!home.contains("CloudKit Mac + iPhone 真机联调"));
+        assert!(!home.contains("UIKit 大纲页落地"));
 
         // 8. Archive moves completed top-level items to Archive.md and updates Home.md
         run_cli(&temp.path, &["archive", "--scope", "ios"]).unwrap();

@@ -38,7 +38,7 @@ Within a root directory, `to` automatically discovers `TODO.md` (scope `root`) a
 
 ```text
 docs/roadmap/
-├── Home.md              # Auto-synced overview (between markers)
+├── Home.md              # Auto-synced summary (between markers)
 ├── _Sidebar.md          # Optional auto-synced sidebar (between markers)
 ├── Archive.md           # Archived completed tasks grouped by YYYY-MM-DD
 ├── TODO.md              # scope: root
@@ -148,7 +148,7 @@ Boards are standard GitHub-Flavored Markdown files with lossless round-tripping 
 
 ## GitHub Wiki Sync (`Home.md` & `_Sidebar.md`)
 
-When `Home.md` contains the markers below, every write command automatically refreshes the overview (unless `--no-sync` is passed):
+When `Home.md` contains the markers below, every write command automatically refreshes the summary there: open and done counts, and links to the board and archive pages. Tasks are not copied onto the home page (unless `--no-sync` is passed):
 
 ```markdown
 # Project Roadmap
@@ -158,8 +158,7 @@ When `Home.md` contains the markers below, every write command automatically ref
 ```
 
 - Run `to home --init` to create `Home.md` or append markers if missing.
-- Completed task subtrees are folded into `<details>` blocks, and metadata tags are rendered in backticks (e.g. `` `high` ``) so `@high` never pings GitHub users.
-- In multi-board setups, sibling Markdown design docs in nested scope folders are automatically linked.
+- With several boards, each gets one line with its counts and the design docs in its folder.
 - If `_Sidebar.md` contains `<!-- to:sidebar:start -->` and `<!-- to:sidebar:end -->`, it is synced automatically as well.
 
 ## Agent-Friendly Workflow
