@@ -2,24 +2,22 @@ use serde::Serialize;
 use tabled::settings::{object::Columns, Modify, Style, Width};
 use tabled::{Table, Tabled};
 
-use crate::model::{Horizon, Task, TodoList};
+use crate::model::{today_iso_date, Horizon, Task, TodoList};
 
 #[derive(Tabled)]
 struct TaskRow {
-    #[tabled(rename = "ID")]
+    #[tabled(rename = "#")]
     id: usize,
-    #[tabled(rename = "State")]
+    #[tabled(rename = " ")]
     state: &'static str,
+    #[tabled(rename = "Title")]
+    title: String,
     #[tabled(rename = "Scope")]
     scope: String,
     #[tabled(rename = "Tags")]
     tags: String,
-    #[tabled(rename = "Added")]
-    added: String,
-    #[tabled(rename = "Done")]
-    done_at: String,
-    #[tabled(rename = "Title")]
-    title: String,
+    #[tabled(rename = "Date")]
+    date: String,
 }
 
 #[derive(Serialize)]
@@ -61,26 +59,25 @@ pub fn render_table(list: &TodoList, indices: &[usize], show_notes: bool) -> Str
         return "No matching tasks.\n".to_string();
     }
 
+    let current_year = today_iso_date().chars().take(4).collect::<String>();
+
     let rows: Vec<TaskRow> = indices
         .iter()
         .map(|&idx| {
             let t = &list.tasks[idx];
             let state = match t.horizon() {
-                Horizon::Now => "now",
-                Horizon::Later => "open",
-                Horizon::Done => "done",
+                Horizon::Now => "🔥",
+                Horizon::Later => "⏳",
+                Horizon::Done => "✅",
             };
-            let scope = list.effective_scope(idx).unwrap_or("-").to_string();
+            let scope = list.effective_scope(idx).unwrap_or("").to_string();
             let eff_tags = list.effective_tags(idx);
-            let tags = if eff_tags.is_empty() {
-                "-".to_string()
-            } else {
-                eff_tags
-                    .iter()
-                    .map(|tag| format!("#{tag}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
+            let tags = eff_tags
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+
             let prefix = if t.indent > 0 {
                 format!("{}└─ ", "  ".repeat(t.indent - 1))
             } else {
@@ -92,29 +89,52 @@ pub fn render_table(list: &TodoList, indices: &[usize], show_notes: bool) -> Str
                     if !note_line.is_empty() {
                         title.push('\n');
                         title.push_str(&"  ".repeat(t.indent));
-                        title.push_str("  ");
+                        title.push_str("  📝 ");
                         title.push_str(note_line);
                     }
                 }
             } else if !t.notes.is_empty() {
-                title.push_str(" [note]");
+                title.push_str(" 📝");
             }
+
+            let date = format_compact_date(t, &current_year);
 
             TaskRow {
                 id: idx + 1,
                 state,
+                title,
                 scope,
                 tags,
-                added: t.added.clone().unwrap_or_else(|| "-".to_string()),
-                done_at: t.done_at.clone().unwrap_or_else(|| "-".to_string()),
-                title,
+                date,
             }
         })
         .collect();
 
     let mut table = Table::new(rows);
     table
-        .with(Style::rounded())
-        .with(Modify::new(Columns::last()).with(Width::wrap(64).keep_words(true)));
+        .with(Style::psql())
+        .with(Modify::new(Columns::new(2..=2)).with(Width::wrap(70).keep_words(true)));
     format!("{table}\n")
+}
+
+fn format_compact_date(t: &Task, current_year: &str) -> String {
+    let short = |d: &str| -> String {
+        if let Some(rest) = d
+            .strip_prefix(current_year)
+            .and_then(|r| r.strip_prefix('-'))
+        {
+            rest.to_string()
+        } else if d.len() >= 4 {
+            d[2..].to_string()
+        } else {
+            d.to_string()
+        }
+    };
+
+    match (t.done, t.added.as_deref(), t.done_at.as_deref()) {
+        (true, _, Some(d)) => format!("✓ {}", short(d)),
+        (true, Some(a), None) => format!("✓ {}", short(a)),
+        (false, Some(a), _) => short(a),
+        _ => String::new(),
+    }
 }
