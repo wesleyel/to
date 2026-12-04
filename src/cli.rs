@@ -307,13 +307,9 @@ pub struct ExportArgs {
     #[arg(long = "platforms", value_name = "LIST")]
     pub platforms: Option<String>,
 
-    /// Sort order within groups (`newest`, `oldest`, `id`)
+    /// Sort order within groups (`scope`, `newest`, `oldest`, `id`)
     #[arg(long = "sort", value_name = "SORT")]
     pub sort: Option<String>,
-
-    /// WIP soft limit shown in summary
-    #[arg(long = "wip-limit", value_name = "N")]
-    pub wip_limit: Option<usize>,
 
     /// Omit completed tasks
     #[arg(long = "open-only")]

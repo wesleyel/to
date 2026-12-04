@@ -54,6 +54,7 @@ impl GroupDim {
 #[serde(rename_all = "lowercase")]
 pub enum ExportSort {
     #[default]
+    Scope,
     Newest,
     Oldest,
     Id,
@@ -62,11 +63,12 @@ pub enum ExportSort {
 impl ExportSort {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "scope" => Ok(Self::Scope),
             "newest" | "desc" => Ok(Self::Newest),
             "oldest" | "asc" => Ok(Self::Oldest),
             "id" => Ok(Self::Id),
             other => Err(format!(
-                "invalid sort `{other}`: expected newest, oldest, or id"
+                "invalid sort `{other}`: expected scope, newest, oldest, or id"
             )),
         }
     }
@@ -82,7 +84,6 @@ pub struct ExportConfig {
     /// Ordered map of `scope_key -> display title` (insertion order preserved by serde_json).
     pub scopes: serde_json::Map<String, serde_json::Value>,
     pub sort: ExportSort,
-    pub wip_limit: usize,
     pub include_done: bool,
     pub summary: bool,
     pub title: String,
@@ -93,7 +94,7 @@ impl Default for ExportConfig {
         Self {
             output: None,
             format: ExportFormat::Gfm,
-            group_by: vec![GroupDim::Scope, GroupDim::Platform, GroupDim::Horizon],
+            group_by: vec![GroupDim::Horizon],
             platforms: vec![
                 "mac".to_string(),
                 "ios".to_string(),
@@ -101,8 +102,7 @@ impl Default for ExportConfig {
                 "linux".to_string(),
             ],
             scopes: serde_json::Map::new(),
-            sort: ExportSort::Newest,
-            wip_limit: 5,
+            sort: ExportSort::Scope,
             include_done: true,
             summary: true,
             title: "TODO".to_string(),
@@ -113,6 +113,7 @@ impl Default for ExportConfig {
 struct SubtreeItem<'a> {
     orig_idx: usize,
     scope: String,
+    scope_rank: (usize, usize),
     platform: String,
     horizon: Horizon,
     tags_label: String,
@@ -126,12 +127,12 @@ impl<'a> SubtreeItem<'a> {
             GroupDim::Platform => self.platform.clone(),
             GroupDim::Tag => self.tags_label.clone(),
             GroupDim::Horizon => match self.horizon {
-                Horizon::Now => "当前在做（短期计划）".to_string(),
-                Horizon::Later => "长期计划".to_string(),
-                Horizon::Done => "已完成".to_string(),
+                Horizon::Now => "🔥 当前在做".to_string(),
+                Horizon::Later => "⏳ 长期计划".to_string(),
+                Horizon::Done => "✅ 已完成".to_string(),
             },
             GroupDim::Status => match self.horizon {
-                Horizon::Done => "已完成".to_string(),
+                Horizon::Done => "✅ 已完成".to_string(),
                 Horizon::Now | Horizon::Later => "未完成".to_string(),
             },
         }
@@ -159,7 +160,7 @@ fn render_gfm_table(list: &TodoList, cfg: &ExportConfig) -> String {
         .collect();
 
     if cfg.sort != ExportSort::Id {
-        let desc = cfg.sort == ExportSort::Newest;
+        let desc = cfg.sort != ExportSort::Oldest;
         rows.sort_by(|&(ia, a), &(ib, b)| {
             cmp_opt_date(
                 a.done_at.as_deref().or(a.added.as_deref()),
@@ -172,9 +173,9 @@ fn render_gfm_table(list: &TodoList, cfg: &ExportConfig) -> String {
 
     for (idx, t) in rows {
         let state = match t.horizon() {
-            Horizon::Now => "now",
-            Horizon::Later => "later",
-            Horizon::Done => "done",
+            Horizon::Now => "🔥",
+            Horizon::Later => "⏳",
+            Horizon::Done => "✅",
         };
         let scope = list.effective_scope(idx).unwrap_or("-");
         let eff_tags = list.effective_tags(idx);
@@ -201,6 +202,7 @@ fn render_gfm_table(list: &TodoList, cfg: &ExportConfig) -> String {
 }
 
 fn render_gfm_grouped(list: &TodoList, cfg: &ExportConfig) -> String {
+    let mut seen_unlisted_scopes: Vec<String> = Vec::new();
     let mut items: Vec<SubtreeItem<'_>> = Vec::new();
     let mut idx = 0usize;
     while idx < list.tasks.len() {
@@ -211,6 +213,25 @@ fn render_gfm_grouped(list: &TodoList, cfg: &ExportConfig) -> String {
             continue;
         }
         let scope = list.effective_scope(idx).unwrap_or("inbox").to_string();
+        let scope_rank = if let Some(pos) = cfg
+            .scopes
+            .keys()
+            .position(|k| k.eq_ignore_ascii_case(&scope))
+        {
+            (0, pos)
+        } else {
+            let pos = if let Some(p) = seen_unlisted_scopes
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(&scope))
+            {
+                p
+            } else {
+                seen_unlisted_scopes.push(scope.clone());
+                seen_unlisted_scopes.len() - 1
+            };
+            (1, pos)
+        };
+
         let plats = list.effective_platforms(idx, &cfg.platforms);
         let platform = plats.join(", ");
         let tags = list.effective_tags(idx);
@@ -226,6 +247,7 @@ fn render_gfm_grouped(list: &TodoList, cfg: &ExportConfig) -> String {
         items.push(SubtreeItem {
             orig_idx: idx,
             scope,
+            scope_rank,
             platform,
             horizon,
             tags_label,
@@ -237,19 +259,13 @@ fn render_gfm_grouped(list: &TodoList, cfg: &ExportConfig) -> String {
     let mut now_count = 0usize;
     let mut later_count = 0usize;
     let mut done_count = 0usize;
-    let mut now_highlights: Vec<(String, String, &Task)> = Vec::new();
 
-    for (i, t) in list.tasks.iter().enumerate() {
+    for t in &list.tasks {
         if t.done {
             done_count += 1;
         } else {
             match t.horizon() {
-                Horizon::Now => {
-                    now_count += 1;
-                    let scope = list.effective_scope(i).unwrap_or("inbox").to_string();
-                    let plats = list.effective_platforms(i, &cfg.platforms).join(", ");
-                    now_highlights.push((scope, plats, t));
-                }
+                Horizon::Now => now_count += 1,
                 Horizon::Later => later_count += 1,
                 Horizon::Done => done_count += 1,
             }
@@ -258,47 +274,13 @@ fn render_gfm_grouped(list: &TodoList, cfg: &ExportConfig) -> String {
 
     let mut out = String::new();
     out.push_str(&format!("# {}\n\n", cfg.title));
-    out.push_str("<!-- Generated by `to export`. Do not edit manually. -->\n");
-    if cfg.include_done {
-        out.push_str(&format!(
-            "> 由 `to export` 自动生成 · 当前在做 {now_count} 项 · 长期计划 {later_count} 项 · 已完成 {done_count} 项\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "> 由 `to export` 自动生成 · 当前在做 {now_count} 项 · 长期计划 {later_count} 项\n"
-        ));
-    }
-
-    if cfg.summary && !now_highlights.is_empty() {
-        now_highlights
-            .sort_by(|a, b| cmp_opt_date(a.2.added.as_deref(), b.2.added.as_deref(), true));
-        out.push('\n');
-        if cfg.wip_limit > 0 && now_count > cfg.wip_limit {
+    if cfg.summary {
+        if cfg.include_done {
             out.push_str(&format!(
-                "## 当前在做 · 速览（WIP: {now_count}/{}，建议控制并发）\n\n",
-                cfg.wip_limit
+                "> 🔥 {now_count} · ⏳ {later_count} · ✅ {done_count}\n"
             ));
         } else {
-            out.push_str(&format!("## 当前在做 · 速览（{now_count}）\n\n"));
-        }
-        for (scope, plats, t) in &now_highlights {
-            let mut badges = format!("`+{scope}`");
-            if plats != "all" {
-                for p in plats.split(", ") {
-                    badges.push_str(&format!(" `#{p}`"));
-                }
-            }
-            for tag in &t.tags {
-                if !cfg.platforms.iter().any(|p| p.eq_ignore_ascii_case(tag)) {
-                    badges.push_str(&format!(" `#{tag}`"));
-                }
-            }
-            let date_suffix = t
-                .added
-                .as_deref()
-                .map(|d| format!(" ({d})"))
-                .unwrap_or_default();
-            out.push_str(&format!("- [ ] {} {badges}{date_suffix}\n", t.text));
+            out.push_str(&format!("> 🔥 {now_count} · ⏳ {later_count}\n"));
         }
     }
 
@@ -351,9 +333,6 @@ fn render_group_level(
             continue;
         }
 
-        if heading_level == 2 {
-            out.push_str("\n---\n");
-        }
         let hashes = "#".repeat(heading_level.min(6));
         let heading = format_group_heading(dim, &key, cfg);
         out.push_str(&format!("\n{hashes} {heading}\n"));
@@ -405,8 +384,8 @@ fn order_keys(items: &[&SubtreeItem<'_>], dim: GroupDim, cfg: &ExportConfig) -> 
             }
             GroupDim::Horizon => {
                 let p = match key.as_str() {
-                    "当前在做（短期计划）" => 0,
-                    "长期计划" => 1,
+                    "🔥 当前在做" => 0,
+                    "⏳ 长期计划" => 1,
                     _ => 2,
                 };
                 (0, p)
@@ -425,37 +404,35 @@ fn order_keys(items: &[&SubtreeItem<'_>], dim: GroupDim, cfg: &ExportConfig) -> 
 fn sort_subtrees(items: &mut Vec<&SubtreeItem<'_>>, sort: ExportSort) {
     match sort {
         ExportSort::Id => items.sort_by_key(|item| item.orig_idx),
+        ExportSort::Scope => items.sort_by(|a, b| {
+            a.scope_rank
+                .cmp(&b.scope_rank)
+                .then_with(|| cmp_date_for_item(a, b, true))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        }),
         ExportSort::Newest => items.sort_by(|a, b| {
-            let ra = &a.tasks[0];
-            let rb = &b.tasks[0];
-            let da = if a.horizon == Horizon::Done {
-                ra.done_at.as_deref().or(ra.added.as_deref())
-            } else {
-                ra.added.as_deref()
-            };
-            let db = if b.horizon == Horizon::Done {
-                rb.done_at.as_deref().or(rb.added.as_deref())
-            } else {
-                rb.added.as_deref()
-            };
-            cmp_opt_date(da, db, true).then_with(|| a.orig_idx.cmp(&b.orig_idx))
+            cmp_date_for_item(a, b, true).then_with(|| a.orig_idx.cmp(&b.orig_idx))
         }),
         ExportSort::Oldest => items.sort_by(|a, b| {
-            let ra = &a.tasks[0];
-            let rb = &b.tasks[0];
-            let da = if a.horizon == Horizon::Done {
-                ra.done_at.as_deref().or(ra.added.as_deref())
-            } else {
-                ra.added.as_deref()
-            };
-            let db = if b.horizon == Horizon::Done {
-                rb.done_at.as_deref().or(rb.added.as_deref())
-            } else {
-                rb.added.as_deref()
-            };
-            cmp_opt_date(da, db, false).then_with(|| a.orig_idx.cmp(&b.orig_idx))
+            cmp_date_for_item(a, b, false).then_with(|| a.orig_idx.cmp(&b.orig_idx))
         }),
     }
+}
+
+fn cmp_date_for_item(a: &SubtreeItem<'_>, b: &SubtreeItem<'_>, desc: bool) -> std::cmp::Ordering {
+    let ra = &a.tasks[0];
+    let rb = &b.tasks[0];
+    let da = if a.horizon == Horizon::Done {
+        ra.done_at.as_deref().or(ra.added.as_deref())
+    } else {
+        ra.added.as_deref()
+    };
+    let db = if b.horizon == Horizon::Done {
+        rb.done_at.as_deref().or(rb.added.as_deref())
+    } else {
+        rb.added.as_deref()
+    };
+    cmp_opt_date(da, db, desc)
 }
 
 fn render_subtree(out: &mut String, item: &SubtreeItem<'_>, cfg: &ExportConfig) {
@@ -482,8 +459,14 @@ fn render_subtree(out: &mut String, item: &SubtreeItem<'_>, cfg: &ExportConfig) 
         out.push_str(&task.text);
 
         if !grouped_scope {
-            if let Some(ref s) = task.scope {
-                out.push_str(&format!(" `+{s}`"));
+            if offset == 0 {
+                if let Some(ref s) = task.scope {
+                    out.push_str(&format!(" `+{s}`"));
+                }
+            } else if let Some(ref s) = task.scope {
+                if s != &item.scope {
+                    out.push_str(&format!(" `+{s}`"));
+                }
             }
         }
 
@@ -501,7 +484,7 @@ fn render_subtree(out: &mut String, item: &SubtreeItem<'_>, cfg: &ExportConfig) 
                         continue;
                     }
                 }
-                out.push_str(&format!(" #{tag}"));
+                out.push_str(&format!(" `#{tag}`"));
             }
         }
 
@@ -509,7 +492,7 @@ fn render_subtree(out: &mut String, item: &SubtreeItem<'_>, cfg: &ExportConfig) 
             && !task.done
             && task.horizon() == Horizon::Now
         {
-            out.push_str(" `@now`");
+            out.push_str(" 🔥");
         }
 
         if let Some(d) = format_date(task) {

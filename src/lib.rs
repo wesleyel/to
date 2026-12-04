@@ -818,9 +818,6 @@ fn cmd_export<W: Write>(
     if let Some(ref s) = args.sort {
         cfg.sort = ExportSort::parse(s).map_err(AppError::InvalidArgs)?;
     }
-    if let Some(w) = args.wip_limit {
-        cfg.wip_limit = w;
-    }
     if args.open_only {
         cfg.include_done = false;
     }
@@ -999,9 +996,16 @@ x 最小化快捷键 +keymap #mac @added(2026-12-03) @done(2026-12-03)
         let md = fs::read_to_string(temp.0.join("wiki/TODO.md")).unwrap();
         assert!(md.contains("## any-custom-scope · 阅读扩展"));
         assert!(md.contains("### all"));
-        assert!(md.contains("#### 当前在做（短期计划）"));
+        assert!(md.contains("#### 🔥 当前在做"));
         assert!(md.contains("- [ ] 阅读模式 (2026-12-04)"));
         assert!(md.contains("## ios · iOS"));
-        assert!(md.contains("  - [ ] 补 VoiceOver #manual (2026-12-04)"));
+        assert!(md.contains("  - [ ] 补 VoiceOver `#manual` (2026-12-04)"));
+
+        // Default horizon-only export sorted by scope order
+        let horizon_out = run_args(&temp.0, &["export", "--group", "horizon"]).unwrap();
+        assert!(horizon_out.contains("## 🔥 当前在做"));
+        assert!(horizon_out.contains("## ⏳ 长期计划"));
+        assert!(horizon_out.contains("`+any-custom-scope`"));
+        assert!(horizon_out.contains("`+ios`"));
     }
 }
